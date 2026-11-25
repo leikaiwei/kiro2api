@@ -3396,6 +3396,60 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    /// 核对上游实际收到的 modelId，响应里的 model 可能只是回显客户端原名。
+    #[tokio::test]
+    async fn sonnet_5_5_is_forwarded_in_current_message_and_history() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/generateAssistantResponse"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(event_frame(
+                "assistantResponseEvent",
+                br#"{"content":"pong"}"#,
+            )))
+            .mount(&server)
+            .await;
+        let st = state(&server.uri(), vec![cred()]);
+        let app = messages_router(st.clone()).merge(crate::protocol::openai::openai_router(st));
+        let cases = [
+            ("/v1/messages", "claude-sonnet-5-5", false),
+            ("/v1/messages", "claude-sonnet-5.5", true),
+            ("/v1/chat/completions", "claude-sonnet-5.5", false),
+            ("/v1/chat/completions", "claude-sonnet-5-5", true),
+        ];
+        for (uri, model, stream) in cases {
+            let body = serde_json::json!({
+                "model": model, "stream": stream, "max_tokens": 16,
+                "messages": [
+                    {"role": "user", "content": "ping"},
+                    {"role": "assistant", "content": "pong"},
+                    {"role": "user", "content": "ping again"}
+                ]
+            });
+            let request = Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{uri} {model} stream={stream}"
+            );
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+        }
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), cases.len());
+        for request in sent {
+            let wire: serde_json::Value = request.body_json().unwrap();
+            let conversation = &wire["conversationState"];
+            for turn in [&conversation["currentMessage"], &conversation["history"][0]] {
+                assert_eq!(turn["userInputMessage"]["modelId"], "claude-sonnet-5.5");
+            }
+        }
+    }
+
     /// 未映射模型 → 400(契约"未映射→400"在 HTTP 层兑现)。
     #[tokio::test]
     async fn unmapped_model_yields_400() {

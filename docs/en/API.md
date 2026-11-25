@@ -65,7 +65,7 @@ curl http://localhost:8080/openai/v1/models \
   -H "Authorization: Bearer sk-your-api-key"
 ```
 
-**Response** (abridged — the list has 17 entries):
+**Response** (abridged — the list has 19 entries):
 ```json
 {
   "object": "list",
@@ -80,7 +80,8 @@ curl http://localhost:8080/openai/v1/models \
 `created` is the hard-coded constant `1700000000` on every entry (not a real publication date), and `owned_by` is the literal `"kiro2api"`.
 
 > ℹ️ **All three protocol lists serve the same catalog.** `GET /openai/v1/models` (and bare `/v1/models`), `GET /claude/v1/models` and `GET /gemini/v1beta/models` are rendered from one catalog compiled into the binary, in this order:
-> `claude-sonnet-4.5`, `claude-sonnet-4.6`, `claude-sonnet-5`, `claude-opus-4.5`, `claude-opus-4.6`, `claude-opus-4.7`, `claude-opus-4.8`, `claude-haiku-4.5`, `claude-fable-5`, `deepseek-3.2`, `glm-5`, `qwen3-coder-next`, `minimax-m2.1`, `minimax-m2.5`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.6-sol`.
+> `claude-sonnet-4.5`, `claude-sonnet-4.6`, `claude-sonnet-5`, `claude-sonnet-5.5`, `claude-opus-4.5`, `claude-opus-4.6`, `claude-opus-4.7`, `claude-opus-4.8`, `claude-opus-5`, `claude-haiku-4.5`, `claude-fable-5`, `deepseek-3.2`, `glm-5`, `qwen3-coder-next`, `minimax-m2.1`, `minimax-m2.5`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.6-sol`.
+> Both `claude-sonnet-5-5` and `claude-sonnet-5.5` resolve to `claude-sonnet-5.5` with a 1,000,000-token context window. `claude-sonnet-5` still selects Sonnet 5.
 > Only the per-protocol JSON shape differs; the ids and their order are identical. **List-then-use works**: every id above is one the gateway's model resolution accepts, so an id taken from this response never trips the gateway's own `400`.
 >
 > The list is still **compiled in, not derived from your pool**: it does not query your accounts and is therefore not filtered by subscription tier. The pool-aware view is `GET /api/admin/models`, which prefers the live per-account capability union once accounts have been probed and falls back to this very same catalog otherwise.
@@ -90,7 +91,7 @@ curl http://localhost:8080/openai/v1/models \
 > - Higher tiers unlock additional Claude-family models (opus/haiku, etc.).
 > - Requesting a model your accounts cannot serve returns a clear `400` (`INVALID_MODEL_ID`) — it is **not** retried and does **not** penalize the account.
 >
-> So a listed id always clears the gateway but is still no guarantee *upstream*, and an unlisted id is not necessarily rejected: incoming model names are resolved by **lowercase substring match** to one of 18 internal Kiro model ids (the 17 catalog ids plus the routing alias `auto`, which the catalog does not list), and only a name matching none of them is rejected with `400` by the gateway itself. Be ready to handle `400` (`INVALID_MODEL_ID`) for any id whose tier your pool does not have. This service's streaming interface is true incremental streaming, pushing tokens as soon as they arrive over the AWS eventstream.
+> So a listed id always clears the gateway but is still no guarantee *upstream*, and an unlisted id is not necessarily rejected: incoming model names are resolved by **lowercase substring match** to one of 20 internal Kiro model ids (the 19 catalog ids plus the routing alias `auto`, which the catalog does not list), and only a name matching none of them is rejected with `400` by the gateway itself. Be ready to handle `400` (`INVALID_MODEL_ID`) for any id whose tier your pool does not have. This service's streaming interface is true incremental streaming, pushing tokens as soon as they arrive over the AWS eventstream.
 
 ### POST /openai/v1/chat/completions
 
@@ -374,7 +375,7 @@ These endpoints follow Anthropic Claude API format. Anthropic Messages is the **
 
 ### GET /claude/v1/models
 
-List available models. Same 17-entry catalog as the other protocol `/models` endpoints, in the same order, rendered in Anthropic's shape — see the note under [GET /openai/v1/models](#get-openaiv1models). `has_more` is always `false` (there is no cursor pagination), `first_id` / `last_id` are the catalog's first and last ids, and `created_at` is the hard-coded constant `2026-01-01T00:00:00Z` on every entry.
+List available models. Same 19-entry catalog as the other protocol `/models` endpoints, in the same order, rendered in Anthropic's shape — see the note under [GET /openai/v1/models](#get-openaiv1models). `has_more` is always `false` (there is no cursor pagination), `first_id` / `last_id` are the catalog's first and last ids, and `created_at` is the hard-coded constant `2026-01-01T00:00:00Z` on every entry.
 
 **Request:**
 ```bash
@@ -382,7 +383,7 @@ curl http://localhost:8080/claude/v1/models \
   -H "Authorization: Bearer sk-your-api-key"
 ```
 
-**Response** (abridged — `data` has 17 entries):
+**Response** (abridged — `data` has 19 entries):
 ```json
 {
   "data": [
@@ -484,7 +485,7 @@ These endpoints follow Google Gemini API format. **Responses are always camelCas
 
 ### GET /gemini/v1beta/models
 
-List available models. Same 17-entry catalog as the other protocol `/models` endpoints, in the same order — see the note under [GET /openai/v1/models](#get-openaiv1models). Each entry carries only `name` (the catalog id prefixed with `models/`) and `supportedGenerationMethods` (the same two methods on every entry); `displayName` is omitted, and there are no `description` / `inputTokenLimit` / `outputTokenLimit` fields.
+List available models. Same 19-entry catalog as the other protocol `/models` endpoints, in the same order — see the note under [GET /openai/v1/models](#get-openaiv1models). Each entry carries only `name` (the catalog id prefixed with `models/`) and `supportedGenerationMethods` (the same two methods on every entry); `displayName` is omitted, and there are no `description` / `inputTokenLimit` / `outputTokenLimit` fields.
 
 **Request:**
 ```bash
@@ -492,7 +493,7 @@ curl http://localhost:8080/gemini/v1beta/models \
   -H "Authorization: Bearer sk-your-api-key"
 ```
 
-**Response** (abridged — `models` has 17 entries):
+**Response** (abridged — `models` has 19 entries):
 ```json
 {
   "models": [
@@ -1293,7 +1294,7 @@ curl http://localhost:8080/api/admin/config \
 
 The real model catalog, with `display_name` / `type` / `max_tokens`. This response is **snake_case**, not camelCase.
 
-This one is pool-aware: it serves the live per-account capability union once accounts have been probed, and otherwise falls back to the same built-in 17-model catalog the protocol `/models` endpoints always serve — so with a warm cache the two lists can differ, and with a cold one they hold the same ids.
+This one is pool-aware: it serves the live per-account capability union once accounts have been probed, and otherwise falls back to the same built-in 19-model catalog the protocol `/models` endpoints always serve — so with a warm cache the two lists can differ, and with a cold one they hold the same ids.
 
 When the union is empty it also kicks off a background refill (single-flight, bounded, with a 60-second cooldown) so a later call can answer from the union; the current call still answers from the catalog. `rate_multiplier` only appears on union entries that carry one — the catalog fallback never emits it.
 

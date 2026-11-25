@@ -119,13 +119,21 @@ pub fn map_model(client_model: &str) -> Option<String> {
     let m = client_model.to_lowercase();
 
     if m.contains("sonnet") {
-        return Some(if ver(&m, "4.6") {
-            "claude-sonnet-4.6".to_string()
-        } else if m.contains("sonnet-5") {
-            "claude-sonnet-5".to_string()
+        let id = if ver(&m, "4.6") {
+            "claude-sonnet-4.6"
+        } else if let Some((_, suffix)) = m.split_once("sonnet-5") {
+            // 只匹配完整的小版本，兼容 5.5、5-5 和后缀日期。
+            let minor = suffix
+                .strip_prefix(['.', '-'])
+                .and_then(|s| s.split(|c: char| !c.is_ascii_alphanumeric()).next());
+            match minor {
+                Some("5") => "claude-sonnet-5.5",
+                _ => "claude-sonnet-5",
+            }
         } else {
-            "claude-sonnet-4.5".to_string()
-        });
+            "claude-sonnet-4.5"
+        };
+        return Some(id.to_string());
     }
     if m.contains("fable") {
         return Some("claude-fable-5".to_string());
@@ -1734,6 +1742,34 @@ mod tests {
     #[test]
     fn maps_sonnet_5_variant() {
         assert_eq!(map_model("sonnet-5"), Some("claude-sonnet-5".to_string()));
+    }
+
+    #[test]
+    fn maps_sonnet_5_5_without_matching_partial_versions() {
+        for alias in [
+            "claude-sonnet-5.5",
+            "claude-sonnet-5-5",
+            "SONNET-5.5",
+            "anthropic.claude-sonnet-5-5:0",
+            "claude-sonnet-5-5-20261002",
+        ] {
+            assert_eq!(
+                map_model(alias).as_deref(),
+                Some("claude-sonnet-5.5"),
+                "{alias}"
+            );
+        }
+        for other in ["claude-sonnet-5", "claude-sonnet-5-20261002"] {
+            assert_eq!(
+                map_model(other).as_deref(),
+                Some("claude-sonnet-5"),
+                "{other}"
+            );
+        }
+        assert_ne!(
+            map_model("sonnet-5.50").as_deref(),
+            Some("claude-sonnet-5.5")
+        );
     }
 
     #[test]

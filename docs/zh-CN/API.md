@@ -226,7 +226,9 @@ cat data/config.json | grep apiKey
 
 | 传入含 | 解析为 |
 |--------|--------|
-| `sonnet`（+`4.6`/`sonnet-5`） | `claude-sonnet-4.5`（/`-4.6`/`-5`） |
+| `claude-sonnet-5-5` / `claude-sonnet-5.5` | `claude-sonnet-5.5`（上下文上限 100 万 token） |
+| `sonnet-5` | `claude-sonnet-5` |
+| `sonnet`（+`4.6`） | `claude-sonnet-4.5`（/`-4.6`） |
 | `opus`（+`4.5`/`4.7`/`4.8`） | `claude-opus-4.6`（/对应） |
 | `haiku` / `fable` | `claude-haiku-4.5` / `claude-fable-5` |
 | `deepseek` / `glm` / `qwen` | `deepseek-3.2` / `glm-5` / `qwen3-coder-next` |
@@ -234,18 +236,18 @@ cat data/config.json | grep apiKey
 | `gpt`+`terra`/`luna`/`sol`/`5.6` | `gpt-5.6-terra`/`-luna`/`-sol` |
 | `auto` | `auto` |
 
-三个协议的 `/models` 端点（`GET /v1/models`、`GET /claude/v1/models`、`GET /v1beta/models`）返回的是**同一份编译期目录**（共 17 条，顺序一致，只是各自换成本协议的条目形状）。目录内容与上表**一一对应**——列出来的每个 id 都是本地映射认得的名字，唯一不在列表里的可用名是路由别名 `auto`。因此"先列模型、再拿列出的 id 发请求"这条客户端标准流程在本服务上成立，不会列出一个调用即 `400` 的名字。目录全量（即三个端点的返回顺序）：
+三个协议的 `/models` 端点（`GET /v1/models`、`GET /claude/v1/models`、`GET /v1beta/models`）返回的是**同一份编译期目录**（共 19 条，顺序一致，只是各自换成本协议的条目形状）。目录内容与上表**一一对应**——列出来的每个 id 都是本地映射认得的名字，另有目录之外的路由别名 `auto`。因此"先列模型、再拿列出的 id 发请求"这条客户端标准流程在本服务上成立，不会列出一个调用即 `400` 的名字。目录全量（即三个端点的返回顺序）：
 
-`claude-sonnet-4.5`、`claude-sonnet-4.6`、`claude-sonnet-5`、`claude-opus-4.5`、`claude-opus-4.6`、`claude-opus-4.7`、`claude-opus-4.8`、`claude-haiku-4.5`、`claude-fable-5`、`deepseek-3.2`、`glm-5`、`qwen3-coder-next`、`minimax-m2.1`、`minimax-m2.5`、`gpt-5.6-terra`、`gpt-5.6-luna`、`gpt-5.6-sol`。
+`claude-sonnet-4.5`、`claude-sonnet-4.6`、`claude-sonnet-5`、`claude-sonnet-5.5`、`claude-opus-4.5`、`claude-opus-4.6`、`claude-opus-4.7`、`claude-opus-4.8`、`claude-opus-5`、`claude-haiku-4.5`、`claude-fable-5`、`deepseek-3.2`、`glm-5`、`qwen3-coder-next`、`minimax-m2.1`、`minimax-m2.5`、`gpt-5.6-terra`、`gpt-5.6-luna`、`gpt-5.6-sol`。
 
 > [!TIP]
-> **可用模型取决于账号订阅档位**：免费档（KIRO FREE）通常只授权 `claude-sonnet-4.5`，opus/GPT 等需更高档位。协议侧的 `/models` 是**编译期常量**，**不读账号池、也不打上游、更不按订阅档位过滤**，所以它答的是"本网关认得哪些模型名"，不是"你的账号能用哪些"：列表里的模型若不在你账号的授权范围内，请求照样返回 `400`（上游 reason 码 `INVALID_MODEL_ID`）。要看**账号实际授权**的集合，用 `GET /api/admin/models`——它在上游模型并集缓存命中时返回各账号 `ListAvailableModels` 的并集（缓存为空时回落到同一份 17 条目录）。
+> **可用模型取决于账号订阅档位**：免费档（KIRO FREE）通常只授权 `claude-sonnet-4.5`，opus/GPT 等需更高档位。协议侧的 `/models` 是**编译期常量**，**不读账号池、也不打上游、更不按订阅档位过滤**，所以它答的是"本网关认得哪些模型名"，不是"你的账号能用哪些"：列表里的模型若不在你账号的授权范围内，请求照样返回 `400`（上游 reason 码 `INVALID_MODEL_ID`）。要看**账号实际授权**的集合，用 `GET /api/admin/models`——它在上游模型并集缓存命中时返回各账号 `ListAvailableModels` 的并集（缓存为空时回落到同一份 19 条目录）。
 
 ## OpenAI 兼容 API
 
 ### GET /v1/models
 
-获取模型列表——本网关的**完整目录全量**（17 条），编译期常量，不读账号池、不打上游，故可用性仍受账号档位限制（详见上文提示）。也可使用带前缀路径 `/openai/v1/models`。
+获取模型列表——本网关的**完整目录全量**（19 条），编译期常量，不读账号池、不打上游，故可用性仍受账号档位限制（详见上文提示）。也可使用带前缀路径 `/openai/v1/models`。
 
 **请求**：
 ```bash
@@ -253,7 +255,7 @@ curl http://localhost:8080/v1/models \
   -H "Authorization: Bearer sk-你的API密钥"
 ```
 
-**响应**：下面就是**全部** 17 条与它们的固定顺序。每条的 `created` 恒为常量 `1700000000`、`owned_by` 恒为 `"kiro2api"`（占位值，既不是真实发布时间也不是真实归属方）：
+**响应**：下面就是**全部** 19 条与它们的固定顺序。每条的 `created` 恒为常量 `1700000000`、`owned_by` 恒为 `"kiro2api"`（占位值，既不是真实发布时间也不是真实归属方）：
 ```json
 {
   "object": "list",
@@ -261,10 +263,12 @@ curl http://localhost:8080/v1/models \
     {"id": "claude-sonnet-4.5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-sonnet-4.6", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-sonnet-5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
+    {"id": "claude-sonnet-5.5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-opus-4.5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-opus-4.6", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-opus-4.7", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-opus-4.8", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
+    {"id": "claude-opus-5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-haiku-4.5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-fable-5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "deepseek-3.2", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
@@ -554,7 +558,7 @@ data: {"type":"response.completed","sequence_number":8,"response":{...}}
 
 ### GET /claude/v1/models
 
-获取模型列表（Anthropic 形状，避开与 OpenAI 裸路径 `/v1/models` 冲突）。**id 与顺序同 `GET /v1/models` 逐条相同**——同一份 17 条目录，只是换成 Anthropic 的条目形状并多了 `display_name`。
+获取模型列表（Anthropic 形状，避开与 OpenAI 裸路径 `/v1/models` 冲突）。**id 与顺序同 `GET /v1/models` 逐条相同**——同一份 19 条目录，只是换成 Anthropic 的条目形状并多了 `display_name`。
 
 **请求**：
 ```bash
@@ -664,7 +668,7 @@ curl -X POST http://localhost:8080/v1/messages/count_tokens \
 
 ### GET /v1beta/models
 
-获取模型列表。也可使用带前缀路径 `/gemini/v1beta/models`。**id 与顺序同 `GET /v1/models` 逐条相同**——同一份 17 条目录，换成 Gemini 的条目形状。
+获取模型列表。也可使用带前缀路径 `/gemini/v1beta/models`。**id 与顺序同 `GET /v1/models` 逐条相同**——同一份 19 条目录，换成 Gemini 的条目形状。
 
 **请求**：
 ```bash
@@ -1325,7 +1329,7 @@ curl http://localhost:8080/api/admin/config \
 
 ### GET /api/admin/models
 
-带 `display_name`/`type`/`max_tokens` 的模型列表（**snake_case 字段名**，同上）。取值优先级：各账号上游 `ListAvailableModels` 的**并集**（缓存命中即用）→ 并集为空时回落到与协议侧 `/models` **同一份** 17 条编译期目录，同时在后台惰性触发一次回填（单飞 + 60 秒冷却 + 有界扫描，不阻塞本次响应，下次请求才可能拿到并集）。所以本端点与协议 `/models` 现在只差一处：缓存热时它给的是**上游按档位实际授权**的并集，协议侧则恒定给目录全量。
+带 `display_name`/`type`/`max_tokens` 的模型列表（**snake_case 字段名**，同上）。取值优先级：各账号上游 `ListAvailableModels` 的**并集**（缓存命中即用）→ 并集为空时回落到与协议侧 `/models` **同一份** 19 条编译期目录，同时在后台惰性触发一次回填（单飞 + 60 秒冷却 + 有界扫描，不阻塞本次响应，下次请求才可能拿到并集）。所以本端点与协议 `/models` 现在只差一处：缓存热时它给的是**上游按档位实际授权**的并集，协议侧则恒定给目录全量。
 
 条目形状：`{id, object:"model", created, owned_by, display_name, type, max_tokens, rate_multiplier?}`。`created` 恒为常量 `1700000000`、`type` 恒为 `"chat"`；`rate_multiplier` 只有上游并集条目带该值时才出现（回落目录的条目不带）。`owned_by` 在回落条目上恒为 `"kiro2api"`，在并集条目上由 id **本地推断**（`auto` → `kiro`，含 `claude` → `anthropic`，含 `gpt` → `openai`，另有 `deepseek`/`minimax`/`glm`/`qwen`，都不匹配则 `unknown`），并非上游下发的字段。并集条目的 `max_tokens` 取上游 `tokenLimits.maxOutputTokens`，缺失（0）时按 `200000` 回落。
 

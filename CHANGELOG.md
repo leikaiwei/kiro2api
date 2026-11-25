@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 修复 Claude Sonnet 5.5 请求被映射到 Sonnet 5 的问题。`claude-sonnet-5-5` 和 `claude-sonnet-5.5` 均使用 `claude-sonnet-5.5`，`claude-sonnet-5` 仍使用 Sonnet 5。模型目录新增 Sonnet 5.5，上下文上限为 100 万 token。[Kiro 发布说明](https://kiro.dev/changelog/models/claude-sonnet-5-5/)
+
 ## [0.21.0] - 2026-11-15
 
 ### Changed

@@ -25,6 +25,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     e("claude-sonnet-4.5", "Claude Sonnet 4.5", 200_000),
     e("claude-sonnet-4.6", "Claude Sonnet 4.6", 200_000),
     e("claude-sonnet-5", "Claude Sonnet 5", 200_000),
+    e("claude-sonnet-5.5", "Claude Sonnet 5.5", 1_000_000),
     e("claude-opus-4.5", "Claude Opus 4.5", 200_000),
     e("claude-opus-4.6", "Claude Opus 4.6", 200_000),
     e("claude-opus-4.7", "Claude Opus 4.7", 200_000),
@@ -54,15 +55,15 @@ const fn e(id: &'static str, display_name: &'static str, max_tokens: u32) -> Cat
 mod tests {
     use super::*;
 
-    /// 目录里的每个 id 都必须能被 `map_model` 识别 —— 否则 `/models` 会列出一个调用即 400
-    /// 的模型,"列出来的就是能用的"这条契约当场破产。
+    /// 目录中的正式 ID 必须原样发给上游，避免模型列表列出 5.5 而实际调用 5。
     #[test]
     fn every_catalogued_id_is_actually_servable() {
         for entry in CATALOG {
-            assert!(
-                crate::kiro::convert::map_model(entry.id).is_some(),
-                "目录里的 {} 无法被 map_model 识别,调用它会直接 400",
-                entry.id
+            assert_eq!(
+                crate::kiro::convert::map_model(entry.id).as_deref(),
+                Some(entry.id),
+                "目录中的模型 {} 没有按原 ID 转发",
+                entry.id,
             );
         }
     }
