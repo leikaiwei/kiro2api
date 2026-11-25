@@ -46,7 +46,7 @@ curl "http://localhost:8080/...?token=sk-your-api-key"
 
 ### GET /models
 
-回傳本服務**完整的可服務模型目錄**（19 個 id）。三個協議的 `/models` 共用同一份目錄（`src/models_catalog.rs`），只是各自套上該協議的外形。
+回傳本服務**完整的可服務模型目錄**（21 個 id）。三個協議的 `/models` 共用同一份目錄（`src/models_catalog.rs`），只是各自套上該協議的外形。
 
 **請求：**
 ```bash
@@ -54,7 +54,7 @@ curl http://localhost:8080/v1/models \
   -H "Authorization: Bearer sk-your-api-key"
 ```
 
-**回應**（節選前 3 條；實際 19 條，完整順序見下）：
+**回應**（節選前 3 條；實際 21 條，完整順序見下）：
 ```json
 {
   "object": "list",
@@ -83,18 +83,18 @@ curl http://localhost:8080/v1/models \
 
 `object` 恆為 `"list"`、每條的 `object` 恆為 `"model"`；`created` 是**寫死的常數** `1700000000`（不讀時鐘），`owned_by` 是**寫死的常數** `"kiro2api"`。
 
-<a id="model-catalog"></a>**完整目錄（19 條，順序即回應順序，三個協議一致）：**
+<a id="model-catalog"></a>**完整目錄（21 條，順序即回應順序，三個協議一致）：**
 
-`claude-sonnet-4.5`、`claude-sonnet-4.6`、`claude-sonnet-5`、`claude-sonnet-5.5`、`claude-opus-4.5`、`claude-opus-4.6`、`claude-opus-4.7`、`claude-opus-4.8`、`claude-opus-5`、`claude-haiku-4.5`、`claude-fable-5`、`deepseek-3.2`、`glm-5`、`qwen3-coder-next`、`minimax-m2.1`、`minimax-m2.5`、`gpt-5.6-terra`、`gpt-5.6-luna`、`gpt-5.6-sol`
+`claude-sonnet-4.5`、`claude-sonnet-4.6`、`claude-sonnet-5`、`claude-sonnet-5.5`、`claude-opus-4.5`、`claude-opus-4.6`、`claude-opus-4.7`、`claude-opus-4.8`、`claude-opus-5`、`claude-opus-5.5`、`claude-haiku-4.5`、`claude-haiku-5.5`、`claude-fable-5`、`deepseek-3.2`、`glm-5`、`qwen3-coder-next`、`minimax-m2.1`、`minimax-m2.5`、`gpt-5.6-terra`、`gpt-5.6-luna`、`gpt-5.6-sol`
 
 > [!IMPORTANT]
 > **「先列模型、再照列出的 id 呼叫」現在真的成立**：目錄裡的每個 id 都是模型名對映表認得的內部 id（有測試把這條契約釘住），因此列出來的 id 不會在本地被判為「無法識別的模型名」。三個協議列的是**同一批 id**，換協議不會看到不一樣的清單。
 >
-> 但這份目錄仍是**寫死的常數**、端點完全不讀帳號池，因此**不依你帳號的訂閱檔位過濾**——池子裡一個帳號都沒有時，它照樣回傳這 19 個 id。上游若判定某模型對當前帳號檔位不可用，仍會回 `400`（上游 reason `INVALID_MODEL_ID`）。要看帳號**實際授權**的動態並集請用 `GET /api/admin/models`（快取命中時回上游並集，未命中才回落到這同一份目錄）。
+> 但這份目錄仍是**寫死的常數**、端點完全不讀帳號池，因此**不依你帳號的訂閱檔位過濾**——池子裡一個帳號都沒有時，它照樣回傳這 21 個 id。上游若判定某模型對當前帳號檔位不可用，仍會回 `400`（上游 reason `INVALID_MODEL_ID`）。要看帳號**實際授權**的動態並集請用 `GET /api/admin/models`（快取命中時回上游並集，未命中才回落到這同一份目錄）。
 >
-> `claude-sonnet-5-5` 與 `claude-sonnet-5.5` 都對映到 `claude-sonnet-5.5`，上下文上限為 100 萬 token。`claude-sonnet-5` 仍選用 Sonnet 5。
+> 三個 5.5 模型都接受以連字號或小數點標示的版本號。`claude-sonnet-5-5` 對映到 `claude-sonnet-5.5`，`claude-opus-5-5` 對映到 `claude-opus-5.5`，`claude-haiku-5-5` 對映到 `claude-haiku-5.5`，上下文上限均為 100 萬 token。`claude-sonnet-5` 和 `claude-opus-5` 各自選用第 5 版，`haiku` 則選用 `claude-haiku-4.5`。
 >
-> 除目錄裡的 19 個 id 外，對映表另認特殊值 `auto`（路由別名，不在 `/models` 清單裡）。
+> 除目錄裡的 21 個 id 外，對映表另認特殊值 `auto`（路由別名，不在 `/models` 清單裡）。
 
 > 💡 **模型選擇建議**：**可用模型取決於帳號訂閱檔位**。
 > - 免費檔（KIRO FREE）通常只授權 `claude-sonnet-4.5`，適合絕大多數對話與 agent 場景，推薦作為預設選擇。
@@ -349,7 +349,7 @@ curl -X POST http://localhost:8080/v1/responses \
 
 ### GET /models
 
-以 Anthropic 形狀回傳**同一份 19 條目錄**（id 與順序和 `/v1/models`、`/v1beta/models` 逐字一致，見上方[完整目錄](#model-catalog)），同樣不依帳號檔位過濾。裸 `/v1/models` 回傳 OpenAI 格式，故 Claude 形狀請走 `/claude/v1/models`（避開與 OpenAI 衝突）——差別只在**外形**，內容不再有差異。
+以 Anthropic 形狀回傳**同一份 21 條目錄**（id 與順序和 `/v1/models`、`/v1beta/models` 逐字一致，見上方[完整目錄](#model-catalog)），同樣不依帳號檔位過濾。裸 `/v1/models` 回傳 OpenAI 格式，故 Claude 形狀請走 `/claude/v1/models`（避開與 OpenAI 衝突）——差別只在**外形**，內容不再有差異。
 
 **請求：**
 ```bash
@@ -357,7 +357,7 @@ curl http://localhost:8080/claude/v1/models \
   -H "Authorization: Bearer sk-your-api-key"
 ```
 
-**回應**（節選前 2 條；實際 19 條）：
+**回應**（節選前 2 條；實際 21 條）：
 ```json
 {
   "data": [
@@ -456,7 +456,7 @@ curl http://localhost:8080/claude/v1/models \
 
 ### GET /models
 
-以 Gemini 形狀回傳**同一份 19 條目錄**（id 與順序和 `/v1/models`、`/claude/v1/models` 逐字一致，見上方[完整目錄](#model-catalog)），只是每個 id 套上 Gemini 慣用的 `models/` 前綴；同樣不依帳號檔位過濾。
+以 Gemini 形狀回傳**同一份 21 條目錄**（id 與順序和 `/v1/models`、`/claude/v1/models` 逐字一致，見上方[完整目錄](#model-catalog)），只是每個 id 套上 Gemini 慣用的 `models/` 前綴；同樣不依帳號檔位過濾。
 
 **請求：**
 ```bash
@@ -464,7 +464,7 @@ curl http://localhost:8080/v1beta/models \
   -H "x-goog-api-key: sk-your-api-key"
 ```
 
-**回應**（節選前 2 條；實際 19 條）：
+**回應**（節選前 2 條；實際 21 條）：
 ```json
 {
   "models": [
@@ -1151,7 +1151,7 @@ curl http://localhost:8080/api/admin/credits/global \
 ### 配置與設定
 
 - `GET /api/admin/config` —— 去敏配置檢視（僅布林 / 非密欄位）。**回應為 snake_case**：`{"host","port","region","load_balancing_mode","max_rpm_per_credential","kiro_version","system_version","node_version","credentials_path","api_key_set","admin_api_key_set"}`。
-- `GET /api/admin/models` —— 帶 `display_name` / `type` / `max_tokens` 的模型列表，**同樣是 snake_case**。內容是各帳號上游 `ListAvailableModels` 的**動態並集**（快取命中即用；並集為空時回落到 19 條的靜態目錄，並在背景惰性回填，回填是單飛 + 有界 + 60 秒冷卻的）。**與協議端點的 `/models` 同源但取捨不同**：協議側一律直接用那份 19 條靜態目錄（模型發現要穩定可預期，不隨快取冷熱變動、也不為一次 `/models` 去打上游），本端點則**優先**回上游並集——那才反映各帳號檔位的真實可用性，靜態目錄只是它的回落項。
+- `GET /api/admin/models` —— 帶 `display_name` / `type` / `max_tokens` 的模型列表，**同樣是 snake_case**。內容是各帳號上游 `ListAvailableModels` 的**動態並集**（快取命中即用；並集為空時回落到 21 條的靜態目錄，並在背景惰性回填，回填是單飛 + 有界 + 60 秒冷卻的）。**與協議端點的 `/models` 同源但取捨不同**：協議側一律直接用那份 21 條靜態目錄（模型發現要穩定可預期，不隨快取冷熱變動、也不為一次 `/models` 去打上游），本端點則**優先**回上游並集——那才反映各帳號檔位的真實可用性，靜態目錄只是它的回落項。
 - `GET /api/admin/config/load-balancing` · `PUT …` —— 執行期讀取 / 切換負載平衡模式（`priority` / `balanced`），落盤 `config.json`。
 - `GET /api/admin/config/auth-keys` · `PUT …` —— 執行期讀取（去敏）/ 輪換 `apiKey` 與 `adminApiKey`；即時生效（無需重啟）。
 - `GET /api/admin/server-info` —— `{masterApiKey,version,kiroVersion,rustVersion,…}` 外加執行期指標（`serverTime`、`serverTimeUnix`、`os`、`memoryUsedBytes`、`memoryTotalBytes`、`cpuPercent`、`runMode`、`pid`、`uptimeSecs`）；`masterApiKey` 為所設定 `apiKey` 的**完整明文**（未設定則 `null`），此處**不去敏**——前端在瀏覽器自行去敏顯示、「複製」按鈕取完整值；要去敏形式請用 `GET /api/admin/config/auth-keys`。`version` 為 kiro2api 版本，`kiroVersion` 為偽裝上游 UA 版本。
@@ -1456,7 +1456,7 @@ Gemini 形狀：
 
 ## 最佳實踐
 
-1. **「先列再用」可以，但別把 `/models` 當白名單**：協議端點的 `/models` 現在回的是完整的 19 條目錄、三個協議一致，且每個 id 本地都認得，照著列出的 id 呼叫不會撞上「無法識別的模型名」。但它是寫死的目錄、**不依帳號訂閱檔位過濾**，上游仍可能判定該模型對當前帳號不可用而回 `400`（`INVALID_MODEL_ID`），請務必處理 `400`；要看帳號實際授權的動態並集請用 `GET /api/admin/models`。
+1. **「先列再用」可以，但別把 `/models` 當白名單**：協議端點的 `/models` 現在回的是完整的 21 條目錄、三個協議一致，且每個 id 本地都認得，照著列出的 id 呼叫不會撞上「無法識別的模型名」。但它是寫死的目錄、**不依帳號訂閱檔位過濾**，上游仍可能判定該模型對當前帳號不可用而回 `400`（`INVALID_MODEL_ID`），請務必處理 `400`；要看帳號實際授權的動態並集請用 `GET /api/admin/models`。
 2. **實現重試邏輯**：對於 5xx 錯誤實現指數退避重試；服務內部已對可自愈的失敗（配額 / 風控 / 限流）做分級冷卻與跨帳號重試，確定性錯誤（如 `INVALID_MODEL_ID`）不會瞎重試。
 3. **監控使用統計**：定期檢查 `/api/admin/usage/daily` 與各帳號 `/balance`（5 分鐘快取）了解服務狀態。
 4. **多帳號提升可用性**：在池中放入多條 Kiro 憑證，令牌到期會自動內存刷新並原子落盤，端點在 Kiro / CodeWhisperer / AmazonQ 間按序回退。

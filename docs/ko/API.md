@@ -207,7 +207,7 @@ curl http://localhost:8080/openai/v1/models \
   -H "Authorization: Bearer sk-당신의키"
 ```
 
-**응답** (지면 관계로 앞 세 항목만 발췌. 실제로는 아래 「모델 카탈로그」 19종이 그 순서 그대로 실립니다):
+**응답** (지면 관계로 앞 세 항목만 발췌. 실제로는 아래 「모델 카탈로그」 21종이 그 순서 그대로 실립니다):
 
 ```json
 {
@@ -237,18 +237,20 @@ curl http://localhost:8080/openai/v1/models \
 | 7 | `claude-opus-4.7` | Claude Opus 4.7 | 200,000 |
 | 8 | `claude-opus-4.8` | Claude Opus 4.8 | 200,000 |
 | 9 | `claude-opus-5` | Claude Opus 5 | 200,000 |
-| 10 | `claude-haiku-4.5` | Claude Haiku 4.5 | 200,000 |
-| 11 | `claude-fable-5` | Claude Fable 5 | 200,000 |
-| 12 | `deepseek-3.2` | DeepSeek 3.2 | 128,000 |
-| 13 | `glm-5` | GLM-5 | 128,000 |
-| 14 | `qwen3-coder-next` | Qwen3 Coder Next | 256,000 |
-| 15 | `minimax-m2.1` | MiniMax M2.1 | 192,000 |
-| 16 | `minimax-m2.5` | MiniMax M2.5 | 192,000 |
-| 17 | `gpt-5.6-terra` | GPT-5.6 Terra | 400,000 |
-| 18 | `gpt-5.6-luna` | GPT-5.6 Luna | 400,000 |
-| 19 | `gpt-5.6-sol` | GPT-5.6 Sol | 128,000 |
+| 10 | `claude-opus-5.5` | Claude Opus 5.5 | 1,000,000 |
+| 11 | `claude-haiku-4.5` | Claude Haiku 4.5 | 200,000 |
+| 12 | `claude-haiku-5.5` | Claude Haiku 5.5 | 1,000,000 |
+| 13 | `claude-fable-5` | Claude Fable 5 | 200,000 |
+| 14 | `deepseek-3.2` | DeepSeek 3.2 | 128,000 |
+| 15 | `glm-5` | GLM-5 | 128,000 |
+| 16 | `qwen3-coder-next` | Qwen3 Coder Next | 256,000 |
+| 17 | `minimax-m2.1` | MiniMax M2.1 | 192,000 |
+| 18 | `minimax-m2.5` | MiniMax M2.5 | 192,000 |
+| 19 | `gpt-5.6-terra` | GPT-5.6 Terra | 400,000 |
+| 20 | `gpt-5.6-luna` | GPT-5.6 Luna | 400,000 |
+| 21 | `gpt-5.6-sol` | GPT-5.6 Sol | 128,000 |
 
-> `claude-sonnet-5-5`와 `claude-sonnet-5.5`는 모두 `claude-sonnet-5.5`로 매핑됩니다. `claude-sonnet-5`는 계속 Sonnet 5를 선택합니다.
+> 5.5 모델은 버전을 하이픈이나 점으로 구분할 수 있습니다. `claude-sonnet-5-5`는 `claude-sonnet-5.5`로, `claude-opus-5-5`는 `claude-opus-5.5`로, `claude-haiku-5-5`는 `claude-haiku-5.5`로 매핑됩니다. `claude-sonnet-5`와 `claude-opus-5`는 각각 버전 5를, `haiku`는 `claude-haiku-4.5`를 선택합니다.
 >
 > 「표시 이름」은 `GET /claude/v1/models`의 `display_name`과 `GET /api/admin/models`의 `display_name`에만 실립니다(OpenAI·Gemini 목록에는 아예 없는 필드입니다). 「컨텍스트 상한」은 카탈로그가 들고 있는 메타데이터로 `GET /api/admin/models`의 `max_tokens`로만 노출되며, 요청에 넣는 `max_tokens`는 여전히 무시됩니다(위 「생성 파라미터에 대한 주의」 참고).
 
@@ -257,7 +259,7 @@ curl http://localhost:8080/openai/v1/models \
 > - 어떤 계정에 무엇이 인가되어 있는지 실제로 알아보려면 `POST /api/admin/credentials/{id}/models/refresh`로 그 계정의 업스트림 목록을 가져온 뒤 `GET /api/admin/models`로 확인하십시오.
 > - 인가되지 않은 모델을 요청하면 정적 실패가 아니라 명확히 `400`(`INVALID_MODEL_ID`)을 반환합니다 — 헛되이 재시도하지 않고 계정을 손상시키지도 않습니다.
 >
-> ⚠️ 프로토콜의 `/models`는 계정 풀이나 구독 등급으로 **필터링되지 않으며**, 목록을 만들려고 업스트림을 치지도 않습니다(컴파일 시점 카탈로그를 그대로 내보냅니다). 따라서 목록에 있는 모델이라도 등급이 인가하지 않으면 `400`(`INVALID_MODEL_ID`)이 날 수 있습니다. 반대로 카탈로그에 없는 표기라도 이름 매핑에 걸리면 정상 동작합니다(예: `gpt-5.6` → `gpt-5.6-sol`, `claude-3-5-sonnet` → `claude-sonnet-4.5`). 이름 매핑이 해석해 내는 내부 모델 id는 카탈로그 19종에 라우팅 별칭 `auto`를 더한 20종입니다. 관리 API `GET /api/admin/models`는 계정들의 업스트림 합집합(캐시)을 우선 반환하고, 합집합이 비어 있을 때 **바로 이 카탈로그 19종**으로 대체합니다.
+> ⚠️ 프로토콜의 `/models`는 계정 풀이나 구독 등급으로 **필터링되지 않으며**, 목록을 만들려고 업스트림을 치지도 않습니다(컴파일 시점 카탈로그를 그대로 내보냅니다). 따라서 목록에 있는 모델이라도 등급이 인가하지 않으면 `400`(`INVALID_MODEL_ID`)이 날 수 있습니다. 반대로 카탈로그에 없는 표기라도 이름 매핑에 걸리면 정상 동작합니다(예: `gpt-5.6` → `gpt-5.6-sol`, `claude-3-5-sonnet` → `claude-sonnet-4.5`). 이름 매핑이 해석해 내는 내부 모델 id는 카탈로그 21종에 라우팅 별칭 `auto`를 더한 22종입니다. 관리 API `GET /api/admin/models`는 계정들의 업스트림 합집합(캐시)을 우선 반환하고, 합집합이 비어 있을 때 **바로 이 카탈로그 21종**으로 대체합니다.
 
 
 ### 이력에서 보완되는 도구 사양
@@ -473,7 +475,7 @@ curl -X POST http://localhost:8080/claude/v1/messages \
 
 ### GET /claude/v1/models
 
-Claude(Anthropic) 형식 모델 목록. 베어 `/v1/models`가 OpenAI 형식을 반환하므로, Anthropic 형태 목록이 필요하면 이 경로를 사용합니다. 내용물은 위 「모델 카탈로그」 19종으로 OpenAI·Gemini 목록과 **완전히 같고 순서도 같습니다** — 형식만 Anthropic 규격일 뿐, Claude 계열만 골라 담지 않습니다(`deepseek-3.2`, `glm-5`, `gpt-5.6-*` 등도 그대로 실립니다).
+Claude(Anthropic) 형식 모델 목록. 베어 `/v1/models`가 OpenAI 형식을 반환하므로, Anthropic 형태 목록이 필요하면 이 경로를 사용합니다. 내용물은 위 「모델 카탈로그」 21종으로 OpenAI·Gemini 목록과 **완전히 같고 순서도 같습니다** — 형식만 Anthropic 규격일 뿐, Claude 계열만 골라 담지 않습니다(`deepseek-3.2`, `glm-5`, `gpt-5.6-*` 등도 그대로 실립니다).
 
 **요청**:
 
@@ -528,7 +530,7 @@ curl -X POST http://localhost:8080/claude/v1/messages/count_tokens \
 
 ### GET /gemini/v1beta/models
 
-Gemini 모델 목록. 내용물은 위 「모델 카탈로그」 19종으로 OpenAI·Anthropic 목록과 같고 순서도 같으며, Gemini 규격대로 `name`에 `models/` 접두사가 붙습니다.
+Gemini 모델 목록. 내용물은 위 「모델 카탈로그」 21종으로 OpenAI·Anthropic 목록과 같고 순서도 같으며, Gemini 규격대로 `name`에 `models/` 접두사가 붙습니다.
 
 **요청**:
 
@@ -1397,7 +1399,7 @@ curl -X POST "http://localhost:8080/api/admin/restart?confirm=true" \
 
 ### GET /api/admin/models
 
-`display_name` / `type` / `max_tokens`를 포함한 모델 목록. 동작은 그대로입니다 — 계정들의 업스트림 `ListAvailableModels` 합집합(캐시)이 비어 있지 않으면 그것을 반환하고, 비어 있으면 세 프로토콜의 `/models`가 쓰는 것과 **똑같은 카탈로그 19종**으로 대체합니다. 즉 캐시가 식어 있는 동안에는 프로토콜 목록과 내용이 같고, 캐시가 채워지면 계정 등급이 실제로 인가한 집합을 반영합니다(합집합에만 있는 모델도, 카탈로그에만 있고 합집합에는 없는 모델도 생길 수 있습니다). 응답 필드명은 패널에 맞춰 **snake_case**입니다(`display_name`, `owned_by`, `max_tokens`, 그리고 `type`).
+`display_name` / `type` / `max_tokens`를 포함한 모델 목록. 동작은 그대로입니다 — 계정들의 업스트림 `ListAvailableModels` 합집합(캐시)이 비어 있지 않으면 그것을 반환하고, 비어 있으면 세 프로토콜의 `/models`가 쓰는 것과 **똑같은 카탈로그 21종**으로 대체합니다. 즉 캐시가 식어 있는 동안에는 프로토콜 목록과 내용이 같고, 캐시가 채워지면 계정 등급이 실제로 인가한 집합을 반영합니다(합집합에만 있는 모델도, 카탈로그에만 있고 합집합에는 없는 모델도 생길 수 있습니다). 응답 필드명은 패널에 맞춰 **snake_case**입니다(`display_name`, `owned_by`, `max_tokens`, 그리고 `type`).
 
 합집합이 비어 있을 때는 이번 응답을 정적 카탈로그로 돌려주면서 뒤에서 회수를 한 번 시도합니다(응답을 막지 않으며, 단일 비행 + 60초 쿨다운 + 실패 상한이 걸려 있습니다). 즉시 채우고 싶으면 아래 `POST /api/admin/credentials/models/refresh`를 쓰십시오.
 

@@ -82,7 +82,7 @@ curl http://localhost:8080/openai/v1/models \
 
 **レスポンス:**
 
-3 プロトコル共通のカタログ（19 件）を定義順にそのまま返します。`object` は常に `"model"`、`created` は定数 `1700000000`、`owned_by` は定数 `"kiro2api"` です（いずれもハードコードで、時計も上流も読みません）。
+3 プロトコル共通のカタログ（21 件）を定義順にそのまま返します。`object` は常に `"model"`、`created` は定数 `1700000000`、`owned_by` は定数 `"kiro2api"` です（いずれもハードコードで、時計も上流も読みません）。
 
 ```json
 {
@@ -97,7 +97,9 @@ curl http://localhost:8080/openai/v1/models \
     {"id": "claude-opus-4.7", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-opus-4.8", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-opus-5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
+    {"id": "claude-opus-5.5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-haiku-4.5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
+    {"id": "claude-haiku-5.5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-fable-5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "deepseek-3.2", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "glm-5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
@@ -116,9 +118,9 @@ curl http://localhost:8080/openai/v1/models \
 > - `opus` / `GPT` などのモデルはより上位の階層が必要です。
 > - サポートされていないモデルをリクエストすると、静かに失敗するのではなく明確に `400`（`INVALID_MODEL_ID`）を返します。
 >
-> ⚠️ 各プロトコルの `/models` が返すのは**バイナリに焼き込まれた共通カタログ**（19 件）です。`GET /v1/models`（= `/openai/v1/models`）・`GET /claude/v1/models`・`GET /v1beta/models`（= `/gemini/v1beta/models`）の 3 つは**同じ id を同じ並び順**で返し、違うのは各プロトコルの形式だけです。アカウントプールもサブスクリプション階層も参照せず、時計も上流も読みません。
+> ⚠️ 各プロトコルの `/models` が返すのは**バイナリに焼き込まれた共通カタログ**（21 件）です。`GET /v1/models`（= `/openai/v1/models`）・`GET /claude/v1/models`・`GET /v1beta/models`（= `/gemini/v1beta/models`）の 3 つは**同じ id を同じ並び順**で返し、違うのは各プロトコルの形式だけです。アカウントプールもサブスクリプション階層も参照せず、時計も上流も読みません。
 >
-> `claude-sonnet-5-5` と `claude-sonnet-5.5` は、どちらもコンテキスト長 100 万トークンの `claude-sonnet-5.5` に解決されます。`claude-sonnet-5` は引き続き Sonnet 5 を指定します。
+> 5.5 の各モデルは、バージョン番号をハイフンで区切ってもドットで区切っても指定できます。`claude-sonnet-5-5` は `claude-sonnet-5.5`、`claude-opus-5-5` は `claude-opus-5.5`、`claude-haiku-5-5` は `claude-haiku-5.5` に解決されます。いずれもコンテキスト長は 100 万トークンです。`claude-sonnet-5` と `claude-opus-5` はそれぞれのバージョン 5 を、`haiku` は `claude-haiku-4.5` を指定します。
 >
 > このカタログの id は**すべて中継側が解釈できる**ため、「一覧を引いて、返ってきた id をそのまま指定する」という標準的な流儀が成立します。ただし**利用可否の保証にはなりません**——名前の解決に成功しても、階層が足りないモデルは上流が拒否するため `400`（`INVALID_MODEL_ID`）になり得ます。`400` には別物が 2 つある点に注意してください：**中継が名前を解決できない**場合（メッセージはソース上の文字列そのままで `无法识别的模型名: <name>`）と、**名前は解決できたが当該アカウントの階層で提供されない**場合（上流の `INVALID_MODEL_ID`）です。カタログの id が返すのは常に後者だけです。
 >
@@ -385,7 +387,7 @@ Anthropic Claude SDK と互換性のあるエンドポイントです（内部�
 
 ### GET /claude/v1/models
 
-Anthropic 形式のモデル一覧を取得します（OpenAI の `/v1/models` との衝突を避けます）。中身は他の 2 プロトコルの `/models` と**同一の共通カタログ**（19 件・同じ並び順）で、違うのは形式だけです（[GET /openai/v1/models](#get-openaiv1models) の注記を参照）。`display_name` はカタログの表示名、`created_at` は全件に同じ定数 `2026-01-01T00:00:00Z` が入ります。`has_more` は常に `false`、`first_id` / `last_id` はこの一覧の先頭と末尾の id（それぞれ `claude-sonnet-4.5` と `gpt-5.6-sol`）です。
+Anthropic 形式のモデル一覧を取得します（OpenAI の `/v1/models` との衝突を避けます）。中身は他の 2 プロトコルの `/models` と**同一の共通カタログ**（21 件・同じ並び順）で、違うのは形式だけです（[GET /openai/v1/models](#get-openaiv1models) の注記を参照）。`display_name` はカタログの表示名、`created_at` は全件に同じ定数 `2026-01-01T00:00:00Z` が入ります。`has_more` は常に `false`、`first_id` / `last_id` はこの一覧の先頭と末尾の id（それぞれ `claude-sonnet-4.5` と `gpt-5.6-sol`）です。
 
 **リクエスト:**
 
@@ -408,7 +410,9 @@ curl http://localhost:8080/claude/v1/models \
     {"type": "model", "id": "claude-opus-4.7", "display_name": "Claude Opus 4.7", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "claude-opus-4.8", "display_name": "Claude Opus 4.8", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "claude-opus-5", "display_name": "Claude Opus 5", "created_at": "2026-01-01T00:00:00Z"},
+    {"type": "model", "id": "claude-opus-5.5", "display_name": "Claude Opus 5.5", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "claude-haiku-4.5", "display_name": "Claude Haiku 4.5", "created_at": "2026-01-01T00:00:00Z"},
+    {"type": "model", "id": "claude-haiku-5.5", "display_name": "Claude Haiku 5.5", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "claude-fable-5", "display_name": "Claude Fable 5", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "deepseek-3.2", "display_name": "DeepSeek 3.2", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "glm-5", "display_name": "GLM-5", "created_at": "2026-01-01T00:00:00Z"},
@@ -515,7 +519,7 @@ Google Gemini API と互換性のあるエンドポイントです。**すべて
 
 ### GET /gemini/v1beta/models
 
-モデル一覧を取得します。中身は他の 2 プロトコルの `/models` と**同一の共通カタログ**（19 件・同じ並び順）で、違うのは形式だけです（[GET /openai/v1/models](#get-openaiv1models) の注記を参照）。各エントリが持つのは `name`（`models/` を前置した id）と `supportedGenerationMethods`（全件で同じ 2 要素の定数）だけで、`displayName` は出力されず（カタログに表示名はありますが Gemini 形式では常に省略されます）、`description` / `inputTokenLimit` / `outputTokenLimit` といったフィールドもありません。
+モデル一覧を取得します。中身は他の 2 プロトコルの `/models` と**同一の共通カタログ**（21 件・同じ並び順）で、違うのは形式だけです（[GET /openai/v1/models](#get-openaiv1models) の注記を参照）。各エントリが持つのは `name`（`models/` を前置した id）と `supportedGenerationMethods`（全件で同じ 2 要素の定数）だけで、`displayName` は出力されず（カタログに表示名はありますが Gemini 形式では常に省略されます）、`description` / `inputTokenLimit` / `outputTokenLimit` といったフィールドもありません。
 
 **リクエスト:**
 
@@ -538,7 +542,9 @@ curl http://localhost:8080/gemini/v1beta/models \
     {"name": "models/claude-opus-4.7", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/claude-opus-4.8", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/claude-opus-5", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
+    {"name": "models/claude-opus-5.5", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/claude-haiku-4.5", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
+    {"name": "models/claude-haiku-5.5", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/claude-fable-5", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/deepseek-3.2", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/glm-5", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
@@ -1271,7 +1277,7 @@ curl http://localhost:8080/api/admin/config \
 
 ### GET /api/admin/models
 
-`display_name` / `type` / `max_tokens` を含むモデル一覧を取得します（フィールド名はパネルに合わせて snake_case）。各アカウントの上流モデル一覧の**和集合**（キャッシュ）を返し、キャッシュが空なら**プロトコル側の `/models` と同じ共通カタログ**（19 件）にフォールバックします。したがってフォールバック時の id 集合はプロトコル側と一致し、違うのは形式だけです（こちらは `display_name` / `type` / `max_tokens` を持ちます）。和集合が非空のときだけ**上流が実際に返した集合**（＝アカウント階層ごとの真の可用性）になり、カタログより広いことも狭いこともあります。
+`display_name` / `type` / `max_tokens` を含むモデル一覧を取得します（フィールド名はパネルに合わせて snake_case）。各アカウントの上流モデル一覧の**和集合**（キャッシュ）を返し、キャッシュが空なら**プロトコル側の `/models` と同じ共通カタログ**（21 件）にフォールバックします。したがってフォールバック時の id 集合はプロトコル側と一致し、違うのは形式だけです（こちらは `display_name` / `type` / `max_tokens` を持ちます）。和集合が非空のときだけ**上流が実際に返した集合**（＝アカウント階層ごとの真の可用性）になり、カタログより広いことも狭いこともあります。
 
 `type` は常に `"chat"`、`created` は定数 `1700000000`。`rate_multiplier` は上流の値がある場合のみ現れます（カタログへのフォールバック時は常に省略）。`max_tokens` は上流が `0`／未提供のとき `200000` に丸められます。和集合が空だった場合、応答はブロックせずに返しつつ、バックグラウンドで上流の実取得を 1 回だけ起動します（プロセス単位のシングルフライト＋ 60 秒クールダウンで制御されるため、同時アクセスで何度も走ることはありません。次回以降のリクエストで動的な一覧に切り替わります）。
 

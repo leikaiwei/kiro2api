@@ -7,6 +7,7 @@
 ### Fixed
 
 - 修复 Claude Sonnet 5.5 请求被映射到 Sonnet 5 的问题。`claude-sonnet-5-5` 和 `claude-sonnet-5.5` 均使用 `claude-sonnet-5.5`，`claude-sonnet-5` 仍使用 Sonnet 5。模型目录新增 Sonnet 5.5，上下文上限为 100 万 token。[Kiro 发布说明](https://kiro.dev/changelog/models/claude-sonnet-5-5/)
+- 修复 Opus 5.5 和 Haiku 5.5 的模型映射。`claude-opus-5-5` 和 `claude-opus-5.5` 均使用 `claude-opus-5.5`，`claude-haiku-5-5` 和 `claude-haiku-5.5` 均使用 `claude-haiku-5.5`。三个协议共用的目录增至 21 项，新增两项的上下文上限均为 100 万 token。[Kiro 模型说明](https://kiro.dev/docs/models/available-models/)
 
 ## [0.21.0] - 2026-11-15
 

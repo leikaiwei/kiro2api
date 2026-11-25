@@ -111,6 +111,17 @@ fn ver(m: &str, dotted: &str) -> bool {
     m.contains(dotted) || m.contains(&dotted.replace('.', "-"))
 }
 
+/// 精确匹配主版本后的完整小版本号（兼容 5.5、5-5 及日期/latest 后缀，排除 5.50、5.5beta）。
+fn has_exact_minor(m: &str, prefix: &str, expected_minor: &str) -> bool {
+    let Some((_, suffix)) = m.split_once(prefix) else {
+        return false;
+    };
+    let minor = suffix
+        .strip_prefix(['.', '-'])
+        .and_then(|s| s.split(|c: char| !c.is_ascii_alphanumeric()).next());
+    minor == Some(expected_minor)
+}
+
 /// 把客户端传入的模型名(任意大小写)映射到内部 Kiro modelId。
 ///
 /// 按"最具体优先"的子串匹配规则(契约 §5),未命中任何已知家族/变体返回 `None`。
@@ -121,15 +132,10 @@ pub fn map_model(client_model: &str) -> Option<String> {
     if m.contains("sonnet") {
         let id = if ver(&m, "4.6") {
             "claude-sonnet-4.6"
-        } else if let Some((_, suffix)) = m.split_once("sonnet-5") {
-            // 只匹配完整的小版本，兼容 5.5、5-5 和后缀日期。
-            let minor = suffix
-                .strip_prefix(['.', '-'])
-                .and_then(|s| s.split(|c: char| !c.is_ascii_alphanumeric()).next());
-            match minor {
-                Some("5") => "claude-sonnet-5.5",
-                _ => "claude-sonnet-5",
-            }
+        } else if has_exact_minor(&m, "sonnet-5", "5") {
+            "claude-sonnet-5.5"
+        } else if m.contains("sonnet-5") {
+            "claude-sonnet-5"
         } else {
             "claude-sonnet-4.5"
         };
@@ -145,6 +151,8 @@ pub fn map_model(client_model: &str) -> Option<String> {
             "claude-opus-4.7".to_string()
         } else if ver(&m, "4.8") {
             "claude-opus-4.8".to_string()
+        } else if has_exact_minor(&m, "opus-5", "5") {
+            "claude-opus-5.5".to_string()
         // opus-5 必须在默认分支**之前**判:漏了它就会被静默降级成 opus-4.6,
         // 客户端拿到的是一个它没要过的、更弱的模型,而且毫无提示。
         } else if m.contains("opus-5") || m.contains("opus5") {
@@ -154,7 +162,11 @@ pub fn map_model(client_model: &str) -> Option<String> {
         });
     }
     if m.contains("haiku") {
-        return Some("claude-haiku-4.5".to_string());
+        return Some(if has_exact_minor(&m, "haiku-5", "5") {
+            "claude-haiku-5.5".to_string()
+        } else {
+            "claude-haiku-4.5".to_string()
+        });
     }
     if m.contains("auto") {
         return Some("auto".to_string());
@@ -1745,31 +1757,29 @@ mod tests {
     }
 
     #[test]
-    fn maps_sonnet_5_5_without_matching_partial_versions() {
-        for alias in [
-            "claude-sonnet-5.5",
-            "claude-sonnet-5-5",
-            "SONNET-5.5",
-            "anthropic.claude-sonnet-5-5:0",
-            "claude-sonnet-5-5-20261002",
+    fn maps_claude_5_5_aliases_without_changing_older_models() {
+        for (family, previous) in [
+            ("sonnet", "claude-sonnet-5"),
+            ("opus", "claude-opus-5"),
+            ("haiku", "claude-haiku-4.5"),
         ] {
-            assert_eq!(
-                map_model(alias).as_deref(),
-                Some("claude-sonnet-5.5"),
-                "{alias}"
-            );
+            let expected = format!("claude-{family}-5.5");
+            for alias in [
+                expected.clone(),
+                format!("claude-{family}-5-5"),
+                format!("{family}-5.5").to_uppercase(),
+                format!("anthropic.claude-{family}-5-5:0"),
+                format!("claude-{family}-5-5-20261123"),
+                format!("claude-{family}-5.5-latest"),
+            ] {
+                assert_eq!(map_model(&alias).as_deref(), Some(expected.as_str()), "{alias}");
+            }
+            for suffix in ["5", "5-20261123", "5.50", "5-50", "5.5beta"] {
+                let other = format!("claude-{family}-{suffix}");
+                assert_eq!(map_model(&other).as_deref(), Some(previous), "{other}");
+            }
         }
-        for other in ["claude-sonnet-5", "claude-sonnet-5-20261002"] {
-            assert_eq!(
-                map_model(other).as_deref(),
-                Some("claude-sonnet-5"),
-                "{other}"
-            );
-        }
-        assert_ne!(
-            map_model("sonnet-5.50").as_deref(),
-            Some("claude-sonnet-5.5")
-        );
+        assert_eq!(map_model("opus5").as_deref(), Some("claude-opus-5"));
     }
 
     #[test]
