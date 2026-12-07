@@ -2182,8 +2182,32 @@
   }
 
   // ---------- interactive login flows ----------
-  function openLoginModal(initialTab) {
+  function buildReplaceTargetField(initialId) {
+    var g = el('div', 'form-group');
+    g.appendChild(elI18n('label', 'form-label', 'login2.replaceTarget'));
+    var sel = el('select', 'form-control');
+    var noneOpt = el('option');
+    noneOpt.value = '';
+    noneOpt.textContent = t('login2.replaceNone');
+    sel.appendChild(noneOpt);
+    (accounts || []).forEach(function (a) {
+      var opt = el('option');
+      opt.value = String(a.id);
+      var label = a.nickname || a.email || ('#' + a.id);
+      opt.textContent = '#' + a.id + ' ' + label + (a.disabled ? ' [已禁用]' : '');
+      sel.appendChild(opt);
+    });
+    if (initialId != null && String(initialId) !== '') {
+      sel.value = String(initialId);
+    }
+    g.appendChild(sel);
+    g.appendChild(elI18n('div', 'form-hint', 'login2.replaceHint'));
+    return { group: g, select: sel };
+  }
+
+  function openLoginModal(initialTab, replaceAccount) {
     var pollTimer = null, pollSessionId = null;
+    var initReplaceId = replaceAccount && replaceAccount.id != null ? String(replaceAccount.id) : '';
 
     var body = el('div');
     var tabs = el('div', 'login-tabs');
@@ -2203,6 +2227,8 @@
     // Builder-ID pane
     var pB = el('div', 'login-pane'); pB.setAttribute('data-pane', 'builderid');
     pB.appendChild(elI18n('p', 'mng-inline-note', 'login2.builderIdDesc'));
+    var pbReplace = buildReplaceTargetField(initReplaceId);
+    pB.appendChild(pbReplace.group);
     var pbRegion = regionField('login2.region', 'us-east-1', 'login2.regionPh');
     pB.appendChild(pbRegion.group);
     var pbStart = elI18n('button', 'btn btn-primary', 'login2.startBuilder'); pbStart.type = 'button';
@@ -2213,6 +2239,8 @@
     // IAM SSO pane
     var pI = el('div', 'login-pane'); pI.setAttribute('data-pane', 'iam-sso');
     pI.appendChild(elI18n('p', 'mng-inline-note', 'login2.iamSsoDesc'));
+    var piReplace = buildReplaceTargetField(initReplaceId);
+    pI.appendChild(piReplace.group);
     var piStartUrl = textField('login2.startUrl', '', 'login2.startUrlPh');
     pI.appendChild(piStartUrl.group);
     var piRegion = regionField('login2.region', 'us-east-1', 'login2.regionPh');
@@ -2255,7 +2283,9 @@
     pbStart.addEventListener('click', function () {
       pbStart.disabled = true;
       pbResult.innerHTML = '';
-      api.post('/login/builderid/start', { region: pbRegion.input.value.trim() || 'us-east-1' })
+      var payload = { region: pbRegion.input.value.trim() || 'us-east-1' };
+      if (pbReplace.select.value) payload.replaceCredentialId = pbReplace.select.value;
+      api.post('/login/builderid/start', payload)
         .then(function (r) {
           pbStart.style.display = 'none';
           renderDeviceCode(pbResult, r);
@@ -2268,7 +2298,9 @@
     piGet.addEventListener('click', function () {
       piGet.disabled = true;
       piResult.innerHTML = '';
-      api.post('/login/iam-sso/start', { startUrl: piStartUrl.input.value.trim(), region: piRegion.input.value.trim() || 'us-east-1' })
+      var payload = { startUrl: piStartUrl.input.value.trim(), region: piRegion.input.value.trim() || 'us-east-1' };
+      if (piReplace.select.value) payload.replaceCredentialId = piReplace.select.value;
+      api.post('/login/iam-sso/start', payload)
         .then(function (r) {
           pollSessionId = r.sessionId || r.session_id;
           var url = r.authorizeUrl || r.authorize_url;
@@ -2293,7 +2325,15 @@
           done.addEventListener('click', function () {
             done.disabled = true;
             api.post('/login/iam-sso/complete', { sessionId: pollSessionId, callbackUrl: cbInput.value.trim() })
-              .then(function () { api.toast(t('login2.done'), 'success'); m.close(); loadAccounts(); })
+              .then(function (r) {
+                api.toast(t('login2.done'), 'success');
+                m.close();
+                var cid = r && (r.credentialId != null ? r.credentialId : r.credential_id);
+                if (cid != null) {
+                  api.get('/credentials/' + encodeURIComponent(cid) + '/balance').catch(function () {});
+                }
+                loadAccounts();
+              })
               .catch(function (e) { done.disabled = false; api.toast(e.message || t('common.error'), 'error'); });
           });
         })

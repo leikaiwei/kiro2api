@@ -2909,6 +2909,72 @@ pub async fn add_credential_to_pool_and_persist(
     Ok((id, email, is_duplicate))
 }
 
+/// 交互式登录完成后的统一落库入口：
+/// 若指定 `replace_credential_id` 且目标仍在池内，则原地替换其 OAuth 凭证并恢复启用态
+/// （保留 id、nickname、priority 等既有元信息）；否则按常规新增并去重。
+async fn upsert_logged_in_credential_and_persist(
+    state: &MessagesState,
+    replace_credential_id: Option<&str>,
+    cred: Credential,
+) -> anyhow::Result<(String, Option<String>, bool)> {
+    if let Some(target_id) = replace_credential_id.filter(|s| !s.trim().is_empty()) {
+        let replaced = {
+            let mut pool = state.pool.lock().await;
+            pool.replace_credential_tokens(target_id, cred.clone())
+        };
+        if let Some((id, email)) = replaced {
+            persist_pool_credentials(state).await?;
+            return Ok((id, email, false));
+        }
+        tracing::warn!(
+            target_id = %target_id,
+            "登录完成时目标账号已不存在，回落为新增账号以防丢失新令牌"
+        );
+    }
+    add_credential_to_pool_and_persist(state, cred).await
+}
+
+/// 登录完成后最佳努力补齐缺失的 profileArn（主要针对企业门户 IAM SSO），
+/// 失败仅记录告警、不阻断登录成功；后续查余额或对话仍会再次触发 ensure_profile。
+async fn best_effort_fill_profile(state: &MessagesState, id: &str, now: u64) {
+    let needs = {
+        let pool = state.pool.lock().await;
+        pool.credential(id).is_some_and(|c| {
+            !c.is_api_key()
+                && c.profile_arn
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+        })
+    };
+    if !needs {
+        return;
+    }
+    if let Err(e) = crate::kiro::profiles::ensure_profile(
+        &state.pool,
+        id,
+        &state.control_client,
+        &state.cfg,
+        now,
+        Some(&state.refresh_ctx),
+    )
+    .await
+    {
+        tracing::warn!(account_id = %id, error = %e, "登录后自动补齐 profileArn 失败，将在首次查余额/调用时重试");
+    }
+}
+
+/// 兼容前端将 replaceCredentialId 传为字符串（"2"）或整数（2）。
+fn normalize_replace_credential_id(v: Option<&serde_json::Value>) -> Option<String> {
+    match v {
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 /// 经共享 `persist_lock` 序列化落盘活池凭据。全部 admin 凭据写盘的单一入口,与刷新路径
 /// (`ensure_fresh::persist_pool_credentials`)共用 `state.refresh_ctx.persist_lock`,故
 /// admin 之间、admin 与刷新之间的落盘互斥、不交错、各落最新快照(见 #13 修复说明)。
@@ -3609,6 +3675,9 @@ fn minted_to_credential(m: MintedCredential, now: u64) -> Credential {
 pub struct BuilderIdStartRequest {
     #[serde(default)]
     pub region: Option<String>,
+    /// 可选：指定原地覆盖的既有账号 ID（字符串或数字），省略则新增账号。
+    #[serde(default)]
+    pub replace_credential_id: Option<serde_json::Value>,
 }
 
 /// `POST /api/admin/login/builderid/start` 响应体,对齐前端 `BuilderIdStartResponse`。
@@ -3627,6 +3696,13 @@ pub async fn login_builderid_start(
     State(state): State<MessagesState>,
     Json(req): Json<BuilderIdStartRequest>,
 ) -> Response {
+    let replace_credential_id = normalize_replace_credential_id(req.replace_credential_id.as_ref());
+    if let Some(ref target_id) = replace_credential_id {
+        let exists = state.pool.lock().await.credential(target_id).is_some();
+        if !exists {
+            return not_found(target_id);
+        }
+    }
     let region = region_or_default(req.region.as_deref());
     let base = oidc_base(&region);
     match crate::kiro::login::builderid::start(&state.client, &base).await {
@@ -3635,7 +3711,11 @@ pub async fn login_builderid_start(
             let verification_uri = pending.verification_uri.clone();
             let interval = pending.interval_secs;
             // region 随会话保留(Pending 本身不含 region,poll 需要它重建 oidc base)。
-            let entry = BuilderIdSession { pending, region };
+            let entry = BuilderIdSession {
+                pending,
+                region,
+                replace_credential_id,
+            };
             let session_id = state.builderid_sessions.put(entry, now_unix());
             Json(BuilderIdStartResponse {
                 session_id,
@@ -3712,7 +3792,13 @@ pub async fn login_builderid_poll(
         Ok(minted) => {
             let mut cred = minted_to_credential(minted, now);
             cred.profile_arn = Some(crate::kiro::credential::BUILDER_ID_DEFAULT_PROFILE.into());
-            match add_credential_to_pool_and_persist(&state, cred).await {
+            match upsert_logged_in_credential_and_persist(
+                &state,
+                entry.replace_credential_id.as_deref(),
+                cred,
+            )
+            .await
+            {
                 Ok((id, email, _is_dup)) => {
                     state.builderid_sessions.remove(&req.session_id);
                     Json(BuilderIdPollResponse {
@@ -3785,6 +3871,9 @@ pub struct IamSsoStartRequest {
     pub start_url: String,
     #[serde(default)]
     pub region: Option<String>,
+    /// 可选：指定原地覆盖的既有账号 ID（字符串或数字），省略则新增账号。
+    #[serde(default)]
+    pub replace_credential_id: Option<serde_json::Value>,
 }
 
 /// `POST /api/admin/login/iam-sso/start` 响应体,对齐前端 `IamSsoStartResponse`。
@@ -3804,6 +3893,13 @@ pub async fn login_iam_sso_start(
     if req.start_url.trim().is_empty() {
         return bad_request("startUrl is required");
     }
+    let replace_credential_id = normalize_replace_credential_id(req.replace_credential_id.as_ref());
+    if let Some(ref target_id) = replace_credential_id {
+        let exists = state.pool.lock().await.credential(target_id).is_some();
+        if !exists {
+            return not_found(target_id);
+        }
+    }
     let region = region_or_default(req.region.as_deref());
     let base = oidc_base(&region);
     match crate::kiro::login::iam_sso::start(&state.client, &base, req.start_url.trim()).await {
@@ -3812,6 +3908,7 @@ pub async fn login_iam_sso_start(
             let entry = IamSsoSession {
                 auth: auth_start,
                 region,
+                replace_credential_id,
             };
             let session_id = state.iam_sso_sessions.put(entry, now_unix());
             Json(IamSsoStartResponse {
@@ -3870,19 +3967,32 @@ pub async fn login_iam_sso_complete(
             // 授权码已兑换:此刻消费会话(防重放),再落库。
             state.iam_sso_sessions.remove(&req.session_id);
             let cred = minted_to_credential(minted, now);
-            match add_credential_to_pool_and_persist(&state, cred).await {
-                Ok((id, email, is_dup)) => Json(AddCredentialResponse {
-                    success: true,
-                    message: if is_dup {
-                        "credential already exists".into()
-                    } else {
-                        "credential added".into()
-                    },
-                    credential_id: id_as_number(&id),
-                    email,
-                    duplicate: is_dup,
-                })
-                .into_response(),
+            let is_replace = entry.replace_credential_id.is_some();
+            match upsert_logged_in_credential_and_persist(
+                &state,
+                entry.replace_credential_id.as_deref(),
+                cred,
+            )
+            .await
+            {
+                Ok((id, email, is_dup)) => {
+                    // 企业门户登录后立即尝试自动发现并落盘 profileArn，避免后续首次查积分 400
+                    best_effort_fill_profile(&state, &id, now).await;
+                    Json(AddCredentialResponse {
+                        success: true,
+                        message: if is_replace {
+                            "credential updated".into()
+                        } else if is_dup {
+                            "credential already exists".into()
+                        } else {
+                            "credential added".into()
+                        },
+                        credential_id: id_as_number(&id),
+                        email,
+                        duplicate: is_dup,
+                    })
+                    .into_response()
+                }
                 Err(e) => persist_failed(&e),
             }
         }
@@ -6539,6 +6649,7 @@ mod tests {
             BuilderIdSession {
                 pending,
                 region: "us-east-1".into(),
+                replace_credential_id: None,
             },
             super::now_unix(),
         );
@@ -6939,6 +7050,7 @@ mod tests {
                     client_secret: "csec".into(),
                 },
                 region: "us-east-1".into(),
+                replace_credential_id: None,
             },
             super::now_unix(),
         );
@@ -6975,6 +7087,7 @@ mod tests {
                     client_secret: "csec".into(),
                 },
                 region: "us-east-1".into(),
+                replace_credential_id: None,
             },
             super::now_unix(),
         );
@@ -7375,5 +7488,58 @@ mod tests {
             crate::kiro::machine_id::derive("rt-import-mid"),
             "该按凭据自己派生一个稳定的"
         );
+    }
+
+    /// 发起 IAM SSO 登录时若指定了不存在的 replaceCredentialId，直接回 404，不浪费 OAuth 流程。
+    #[tokio::test]
+    async fn iam_sso_start_rejects_unknown_replace_credential_id() {
+        let cfg = cfg_with_temp_creds();
+        let app = admin_api_router(state_with(vec![cred("1")], cfg));
+        let (st, _v) = send(
+            &app,
+            Method::POST,
+            "/api/admin/login/iam-sso/start",
+            Some(r#"{"startUrl":"https://org.awsapps.com/start","replaceCredentialId":"99"}"#),
+        )
+        .await;
+        assert_eq!(st, HttpStatusCode::NOT_FOUND);
+    }
+
+    /// 指定已有账号 ID 走原地覆盖落盘：不新增账号、保留原昵称并恢复启用态。
+    #[tokio::test]
+    async fn upsert_logged_in_credential_replaces_existing_in_place() {
+        let cfg = cfg_with_temp_creds();
+        let path = cfg.credentials_path.clone();
+        let mut old = cred("2");
+        old.nickname = Some("idc-account-1".into());
+        old.disabled = true;
+        old.auth = AuthMethod::Idc;
+        old.provider = Some(crate::kiro::credential::Provider::Idc);
+        let state = state_with(vec![old], cfg);
+
+        let mut minted = cred("");
+        minted.auth = AuthMethod::Idc;
+        minted.provider = Some(crate::kiro::credential::Provider::Idc);
+        minted.refresh_token = "fresh-rt-2".into();
+        minted.access_token = "fresh-at-2".into();
+        minted.client_id = Some("cid-2".into());
+        minted.client_secret = Some("csec-2".into());
+
+        let (id, _email, is_dup) = super::upsert_logged_in_credential_and_persist(
+            &state,
+            Some("2"),
+            minted,
+        )
+        .await
+        .expect("原地覆盖应落盘成功");
+        assert_eq!(id, "2");
+        assert!(!is_dup);
+
+        let on_disk = crate::kiro::credential::load(&path).expect("凭据文件应可读");
+        assert_eq!(on_disk.len(), 1, "原地覆盖不得产生第二个账号");
+        assert_eq!(on_disk[0].id, "2");
+        assert_eq!(on_disk[0].nickname.as_deref(), Some("idc-account-1"));
+        assert_eq!(on_disk[0].refresh_token, "fresh-rt-2");
+        assert!(!on_disk[0].disabled);
     }
 }

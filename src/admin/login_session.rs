@@ -129,19 +129,21 @@ impl<T: Clone> LoginSessions<T> {
     }
 }
 
-/// Builder-ID 设备码会话的存储值:待批准态 + region。
+/// Builder-ID 设备码会话的存储值:待批准态 + region + 可选覆盖目标账号 id。
 /// `Pending` 本身不含 region,而 `/poll` 需要 region 重建 oidc base,故一并保留。
 #[derive(Clone)]
 pub struct BuilderIdSession {
     pub pending: crate::kiro::login::builderid::Pending,
     pub region: String,
+    pub replace_credential_id: Option<String>,
 }
 
-/// IAM SSO 授权码会话的存储值:授权态(含 PKCE verifier + state)+ region。
+/// IAM SSO 授权码会话的存储值:授权态(含 PKCE verifier + state)+ region + 可选覆盖目标账号 id。
 #[derive(Clone)]
 pub struct IamSsoSession {
     pub auth: crate::kiro::login::iam_sso::AuthStart,
     pub region: String,
+    pub replace_credential_id: Option<String>,
 }
 
 /// 32 字节 CSPRNG → base64url-nopad(43 字符),作会话标识(不可猜)。

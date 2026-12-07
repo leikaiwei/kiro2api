@@ -270,9 +270,16 @@ pub async fn fetch_usage_limits_fresh(
     })
     .map(|c| crate::http::unary_for(&c));
     let client = per_cred.as_ref().unwrap_or(client);
-    let cred = crate::kiro::ensure_fresh::ensure_fresh(pool, cred_id, client, now_unix, 300, ctx)
+    crate::kiro::ensure_fresh::ensure_fresh(pool, cred_id, client, now_unix, 300, ctx)
         .await
         .map_err(|_| BalanceError::Http)?;
+    // 查余额前自动补齐缺失的 profileArn（企业门户 IdC 登录后初始为空，缺之会 400 Invalid profileArn）
+    let cred = crate::kiro::profiles::ensure_profile(pool, cred_id, client, cfg, now_unix, ctx)
+        .await
+        .map_err(|e| BalanceError::Upstream {
+            status: if e.status == 0 { 502 } else { e.status },
+            message: e.message,
+        })?;
     match fetch_usage_limits(client, cfg, &cred).await {
         // 401/403:该 access_token 可能已被服务端失效(哪怕尚未过期)。强制刷新令牌后重试一次。
         Err(e) if e.is_auth() => {

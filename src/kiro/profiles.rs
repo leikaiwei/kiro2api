@@ -124,7 +124,9 @@ async fn query(
     imp: &Impersonation,
 ) -> Result<Vec<String>, ProfileError> {
     let url = format!("{}/", base.trim_end_matches('/'));
-    let mut body = serde_json::json!({"maxResults":100});
+    // AWS ListAvailableProfiles 对 maxResults 有严格上限（50/100 均会 400 REQUEST_BODY_INVALID），
+    // 空对象使用服务端默认分页大小，仅翻页时附带 nextToken。
+    let mut body = serde_json::json!({});
     let mut arns = Vec::new();
     let mut tokens = HashSet::new();
     loop {
@@ -419,7 +421,7 @@ mod tests {
         let s = MockServer::start().await;
         page(
             &s,
-            serde_json::json!({"maxResults":100}),
+            serde_json::json!({}),
             serde_json::json!({"profiles":[{"arn":"arn:one"}]}),
         )
         .await;
@@ -445,19 +447,19 @@ mod tests {
         let s = MockServer::start().await;
         page(
             &s,
-            serde_json::json!({"maxResults":100}),
+            serde_json::json!({}),
             serde_json::json!({"profiles":[{"arn":"first"}],"nextToken":"two"}),
         )
         .await;
         page(
             &s,
-            serde_json::json!({"maxResults":100,"nextToken":"two"}),
+            serde_json::json!({"nextToken":"two"}),
             serde_json::json!({"profiles":[{"arn":"second"}],"nextToken":"three"}),
         )
         .await;
         page(
             &s,
-            serde_json::json!({"maxResults":100,"nextToken":"three"}),
+            serde_json::json!({"nextToken":"three"}),
             serde_json::json!({"profiles":[]}),
         )
         .await;
@@ -472,7 +474,7 @@ mod tests {
         let s = MockServer::start().await;
         page(
             &s,
-            serde_json::json!({"maxResults":100}),
+            serde_json::json!({}),
             serde_json::json!({"profiles":[]}),
         )
         .await;
@@ -547,12 +549,12 @@ mod tests {
         let s = MockServer::start().await;
         page(
             &s,
-            serde_json::json!({"maxResults":100}),
+            serde_json::json!({}),
             serde_json::json!({"profiles":[{"arn":"first"}],"nextToken":"two"}),
         )
         .await;
         Mock::given(body_json(
-            serde_json::json!({"maxResults":100,"nextToken":"two"}),
+            serde_json::json!({"nextToken":"two"}),
         ))
         .respond_with(ResponseTemplate::new(500))
         .expect(1)
@@ -613,7 +615,7 @@ mod tests {
         let s = MockServer::start().await;
         page(
             &s,
-            serde_json::json!({"maxResults":100}),
+            serde_json::json!({}),
             serde_json::json!({"profiles":[{"arn":"one"}]}),
         )
         .await;

@@ -1102,6 +1102,51 @@ impl Pool {
         true
     }
 
+    /// 交互式重新登录原地覆盖既有账号的 OAuth 凭证，并恢复为健康启用态。
+    /// 保留既有账号的 id、nickname、email、priority、weight、label、代理与已冻结 machine_id，
+    /// 避免重新登录生成重复的无名新账号。
+    pub fn replace_credential_tokens(
+        &mut self,
+        id: &str,
+        minted: Credential,
+    ) -> Option<(String, Option<String>)> {
+        let e = self.find(id)?;
+        let c = &mut e.cred;
+        let provider_changed = c.auth != minted.auth || c.provider != minted.provider;
+        c.access_token = minted.access_token;
+        c.refresh_token = minted.refresh_token;
+        c.expires_at_unix = minted.expires_at_unix;
+        c.auth = minted.auth;
+        c.provider = minted.provider;
+        c.region = minted.region;
+        c.client_id = minted.client_id;
+        c.client_secret = minted.client_secret;
+        if let Some(arn) = minted.profile_arn {
+            if provider_changed || c.profile_arn.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                c.profile_arn = Some(arn);
+            }
+        } else if provider_changed {
+            c.profile_arn = None;
+        }
+        if c.email.is_none() {
+            c.email = minted.email;
+        }
+        c.disabled = false;
+        c.status_reason = None;
+        c.quota_reset_unix = None;
+        crate::kiro::credential::freeze_machine_id(c);
+        e.disabled = false;
+        e.strikes = 0;
+        e.cooldown_until = 0;
+        e.last_fault = None;
+        e.unconfirmed_refresh = false;
+        e.status_reason = StatusReason::None;
+        e.unsupported_models.clear();
+        let email = c.email.clone();
+        self.current = None;
+        Some((id.to_string(), email))
+    }
+
     pub(crate) fn credential(&self, id: &str) -> Option<Credential> {
         self.entries
             .iter()
@@ -2497,6 +2542,43 @@ mod tests {
         assert_eq!(stats[0].auth_method, "idc");
         assert_eq!(stats[0].region, "eu-west-1");
         assert_eq!(stats[0].email.as_deref(), Some("user@example.com"));
+    }
+
+    #[test]
+    fn replace_credential_tokens_updates_in_place_and_reenables() {
+        let mut old = cred("2", 1);
+        old.auth = AuthMethod::Idc;
+        old.provider = Some(crate::kiro::credential::Provider::Idc);
+        old.nickname = Some("idc-account-1".into());
+        old.profile_arn = Some("arn:aws:codewhisperer:us-east-1:123:profile/ORG".into());
+        old.disabled = true;
+        old.machine_id = Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
+        let mut p = Pool::new(vec![old], LbMode::Priority);
+
+        let mut minted = cred("", 1);
+        minted.auth = AuthMethod::Idc;
+        minted.provider = Some(crate::kiro::credential::Provider::Idc);
+        minted.access_token = "new-at".into();
+        minted.refresh_token = "new-rt".into();
+        minted.client_id = Some("new-cid".into());
+        minted.client_secret = Some("new-csec".into());
+        minted.profile_arn = None;
+
+        let res = p.replace_credential_tokens("2", minted);
+        assert!(res.is_some());
+        let snap = p.snapshot_credentials();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, "2");
+        assert_eq!(snap[0].nickname.as_deref(), Some("idc-account-1"));
+        assert_eq!(snap[0].refresh_token, "new-rt");
+        assert_eq!(snap[0].access_token, "new-at");
+        assert_eq!(snap[0].client_id.as_deref(), Some("new-cid"));
+        assert_eq!(
+            snap[0].profile_arn.as_deref(),
+            Some("arn:aws:codewhisperer:us-east-1:123:profile/ORG")
+        );
+        assert!(!snap[0].disabled);
+        assert!(p.replace_credential_tokens("999", cred("", 1)).is_none());
     }
 
     #[test]
