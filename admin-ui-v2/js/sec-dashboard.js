@@ -780,7 +780,8 @@
     try { lb = await K.api.get('/config/load-balancing'); } catch (e) { lb = null; }
     var mode = (lb && typeof lb.mode === 'string') ? lb.mode.toLowerCase() : null;
     var key = mode === 'balanced' ? 'dash.rot.balanced'
-            : mode === 'priority' ? 'dash.rot.priority' : null;
+            : mode === 'priority' ? 'dash.rot.priority'
+            : mode === 'affinity' ? 'dash.rot.affinity' : null;
     els.rotationValue.textContent = key ? t(key) : (mode || '—');
   }
 

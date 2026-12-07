@@ -33,6 +33,8 @@ pub enum LbMode {
     Priority,
     /// 均衡(按权重轮询)。
     Balanced,
+    /// 会话亲和(按 x-kiro-session + 小时桶的加权 Rendezvous 一致性哈希;缺头时按权重轮询)。
+    Affinity,
 }
 
 /// 失败类别(按可观测语义)。
@@ -810,10 +812,24 @@ impl Pool {
         allowed: Option<&BoundCredentialIds>,
         model: Option<&str>,
     ) -> Option<Credential> {
-        self.select_excluding_for_model(
+        self.select_for_model_with_session(now_unix, exclude_ids, allowed, model, None)
+    }
+
+    /// 带可选会话亲和键的选号入口：在 [`LbMode::Affinity`] 模式下，按 `session_key + 小时桶`
+    /// 做加权一致性哈希（同会话保前缀缓存、多会话按权重分流、缺头时按权重轮询）。
+    pub fn select_for_model_with_session(
+        &mut self,
+        now_unix: u64,
+        exclude_ids: &std::collections::HashSet<String>,
+        allowed: Option<&BoundCredentialIds>,
+        model: Option<&str>,
+        session_key: Option<&str>,
+    ) -> Option<Credential> {
+        self.select_excluding_for_model_with_session(
             now_unix,
             |c| exclude_ids.contains(&c.id) || allowed.is_some_and(|b| !b.allows(&c.id)),
             model,
+            session_key,
         )
     }
 
@@ -843,6 +859,69 @@ impl Pool {
         now_unix: u64,
         excluded: impl Fn(&Credential) -> bool,
         model: Option<&str>,
+    ) -> Option<Credential> {
+        self.select_excluding_for_model_with_session(now_unix, excluded, model, None)
+    }
+
+    /// 按权重轮询（Balanced 与 Affinity 缺省无会话头时的共同回退逻辑）。
+    fn pick_weighted_round_robin(&mut self, active: &[usize]) -> usize {
+        let total: u32 = active
+            .iter()
+            .map(|&i| self.entries[i].cred.effective_weight())
+            .sum();
+        let step = (self.cursor as u32 + 1) % total.max(1);
+        self.cursor = step as usize;
+        let mut acc = 0u32;
+        let mut chosen = active[0];
+        for &i in active {
+            acc += self.entries[i].cred.effective_weight();
+            if step < acc {
+                chosen = i;
+                break;
+            }
+        }
+        chosen
+    }
+
+    /// 加权 Rendezvous (HRW) 一致性哈希：给定 `session_key` 与小时桶，选 `-ln(u) / weight`
+    /// 最小的可用账号。数学上严格满足 P(i) = w_i / sum(w)，且部分账号摘除或排除重试时
+    /// 其余账号相对顺序完全稳定、自动顺延到次优健康账号。
+    fn pick_weighted_affinity(&self, active: &[usize], session_key: &str, now_unix: u64) -> usize {
+        use sha2::{Digest, Sha256};
+        let hour_bucket = now_unix / 3600;
+        let mut best_idx = active[0];
+        let mut best_score = f64::INFINITY;
+        for &i in active {
+            let cred = &self.entries[i].cred;
+            let w = cred.effective_weight() as f64;
+            let mut hasher = Sha256::new();
+            hasher.update(session_key.as_bytes());
+            hasher.update(b"|");
+            hasher.update(hour_bucket.to_string().as_bytes());
+            hasher.update(b"|");
+            hasher.update(cred.id.as_bytes());
+            let digest = hasher.finalize();
+            let raw = u64::from_be_bytes([
+                digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
+                digest[7],
+            ]);
+            // 归一化到 (0.0, 1.0]，避免 raw == 0 导致 ln(0) = -inf
+            let u = ((raw as f64) + 1.0) / ((u64::MAX as f64) + 1.0);
+            let score = -u.ln() / w;
+            if score < best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        best_idx
+    }
+
+    fn select_excluding_for_model_with_session(
+        &mut self,
+        now_unix: u64,
+        excluded: impl Fn(&Credential) -> bool,
+        model: Option<&str>,
+        session_key: Option<&str>,
     ) -> Option<Credential> {
         let n = self.entries.len();
         if n == 0 {
@@ -922,25 +1001,11 @@ impl Pool {
                 self.current = Some(self.entries[idx].cred.id.clone());
                 idx
             }
-            LbMode::Balanced => {
-                // 按权重轮询(仅在可用 active 集合上展开):cursor 在"权重展开"序上前进
-                let total: u32 = active
-                    .iter()
-                    .map(|&i| self.entries[i].cred.effective_weight())
-                    .sum();
-                let step = (self.cursor as u32 + 1) % total.max(1);
-                self.cursor = step as usize;
-                let mut acc = 0u32;
-                let mut chosen = active[0];
-                for &i in &active {
-                    acc += self.entries[i].cred.effective_weight();
-                    if step < acc {
-                        chosen = i;
-                        break;
-                    }
-                }
-                chosen
-            }
+            LbMode::Balanced => self.pick_weighted_round_robin(&active),
+            LbMode::Affinity => match session_key.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(key) => self.pick_weighted_affinity(&active, key, now_unix),
+                None => self.pick_weighted_round_robin(&active),
+            },
         };
         self.record_request(pick, now_unix);
         Some(self.entries[pick].cred.clone())
@@ -2579,6 +2644,68 @@ mod tests {
         );
         assert!(!snap[0].disabled);
         assert!(p.replace_credential_tokens("999", cred("", 1)).is_none());
+    }
+
+    #[test]
+    fn affinity_sticks_same_session_within_hour_and_distributes_by_weight() {
+        let mut p = Pool::new(vec![cred("1", 5), cred("2", 2)], LbMode::Affinity);
+        let empty = std::collections::HashSet::new();
+        let t0 = 1_700_000_000; // 某一小时内起点
+        let first = p
+            .select_for_model_with_session(t0, &empty, None, None, Some("sess-abc"))
+            .unwrap()
+            .id;
+        // 同一小时内重复请求必须 100% 粘住同一账号
+        for dt in [10, 60, 600, 1200] {
+            let pick = p
+                .select_for_model_with_session(t0 + dt, &empty, None, None, Some("sess-abc"))
+                .unwrap()
+                .id;
+            assert_eq!(pick, first);
+        }
+        // 排除首选账号（模拟跨账号故障重试）时，自动切到次优健康账号
+        let mut ex = std::collections::HashSet::new();
+        ex.insert(first.clone());
+        let fallback = p
+            .select_for_model_with_session(t0, &ex, None, None, Some("sess-abc"))
+            .unwrap()
+            .id;
+        assert_ne!(fallback, first);
+
+        // 大量独立会话应按 5:2 权重（~71.4% : ~28.6%）分布，两个账号都能分到流量
+        let mut c1 = 0usize;
+        let mut c2 = 0usize;
+        for i in 0..700 {
+            let sid = format!("session-{i:04}");
+            let id = p
+                .select_for_model_with_session(t0, &empty, None, None, Some(&sid))
+                .unwrap()
+                .id;
+            if id == "1" {
+                c1 += 1;
+            } else {
+                c2 += 1;
+            }
+        }
+        assert!(c1 > 420 && c1 < 580, "权重 5 期望约 500，实际 c1={c1}, c2={c2}");
+        assert!(c2 > 120 && c2 < 280, "权重 2 期望约 200，实际 c1={c1}, c2={c2}");
+    }
+
+    #[test]
+    fn affinity_without_session_key_falls_back_to_weighted_round_robin() {
+        let mut p = Pool::new(vec![cred("1", 2), cred("2", 1)], LbMode::Affinity);
+        let empty = std::collections::HashSet::new();
+        let mut picks = Vec::new();
+        for _ in 0..6 {
+            picks.push(
+                p.select_for_model_with_session(1_700_000_000, &empty, None, None, None)
+                    .unwrap()
+                    .id,
+            );
+        }
+        let c1 = picks.iter().filter(|id| id.as_str() == "1").count();
+        let c2 = picks.iter().filter(|id| id.as_str() == "2").count();
+        assert_eq!((c1, c2), (4, 2));
     }
 
     #[test]

@@ -112,6 +112,7 @@ window.I18N = {
   'dash.rotationStrategy': { 'zh-CN': '轮换策略:', 'zh-TW': '輪換策略:', 'en': 'Rotation:', 'ja': 'ローテーション:', 'ko': '로테이션:' },
   'dash.rot.balanced':    { 'zh-CN': '均衡', 'zh-TW': '均衡', 'en': 'Balanced', 'ja': 'バランス', 'ko': '균등' },
   'dash.rot.priority':    { 'zh-CN': '优先级', 'zh-TW': '優先級', 'en': 'Priority', 'ja': '優先度', 'ko': '우선순위' },
+  'dash.rot.affinity':    { 'zh-CN': '会话亲和', 'zh-TW': '會話親和', 'en': 'Session Affinity', 'ja': 'セッション親和', 'ko': '세션 친화성' },
   // ---- Dashboard system-info panel ----
   'dash.checkUpdate':     { 'zh-CN': '检查更新', 'zh-TW': '檢查更新', 'en': 'Check Update', 'ja': '更新を確認', 'ko': '업데이트 확인' },
   'dash.noUpdateFeed':    { 'zh-CN': '当前版本 v{version}，暂无更新检查', 'zh-TW': '當前版本 v{version}，暫無更新檢查', 'en': 'Current version v{version}. Update check unavailable.', 'ja': '現在のバージョン v{version}。更新チェックは利用できません。', 'ko': '현재 버전 v{version}. 업데이트 확인을 사용할 수 없습니다.' },
@@ -689,6 +690,7 @@ window.I18N = {
   'set.lbMode':           { 'zh-CN': '模式', 'zh-TW': '模式', 'en': 'Mode', 'ja': 'モード', 'ko': '모드' },
   'set.lbPriority':       { 'zh-CN': '优先级', 'zh-TW': '優先順序', 'en': 'Priority', 'ja': '優先度', 'ko': '우선순위' },
   'set.lbBalanced':       { 'zh-CN': '均衡', 'zh-TW': '均衡', 'en': 'Balanced', 'ja': 'バランス', 'ko': '균등' },
+  'set.lbAffinity':       { 'zh-CN': '会话亲和（加权哈希）', 'zh-TW': '會話親和（加權雜湊）', 'en': 'Session Affinity (Weighted Hash)', 'ja': 'セッション親和（重み付きハッシュ）', 'ko': '세션 친화성 (가중 해시)' },
   'set.authKeys':         { 'zh-CN': '认证密钥', 'zh-TW': '認證金鑰', 'en': 'Authentication Keys', 'ja': '認証キー', 'ko': '인증 키' },
   'set.apiKey':           { 'zh-CN': 'API 密钥', 'zh-TW': 'API 金鑰', 'en': 'API Key', 'ja': 'API キー', 'ko': 'API 키' },
   'set.adminApiKey':      { 'zh-CN': '管理员 API 密钥', 'zh-TW': '管理員 API 金鑰', 'en': 'Admin API Key', 'ja': '管理者 API キー', 'ko': '관리자 API 키' },

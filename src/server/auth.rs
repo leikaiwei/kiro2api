@@ -253,6 +253,70 @@ fn attach_reservation_to_response(
     Response::from_parts(parts, new_body)
 }
 
+/// 协议层会话亲和上下文：沿单次 HTTP 请求的 async 任务透传 `x-kiro-session` 头，
+/// 并在选号后把命中的凭据 ID 回写进响应头 `x-kiro-account-id`，便于前置代理统计每账号粘住会话。
+#[derive(Clone)]
+struct RequestAffinityCtx {
+    session_key: Option<String>,
+    selected_account_id: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+tokio::task_local! {
+    static REQUEST_AFFINITY: RequestAffinityCtx;
+}
+
+/// 请求头名：客户端或前置代理注入的会话亲和标识。
+pub const SESSION_AFFINITY_HEADER: &str = "x-kiro-session";
+/// 响应头名：回传实际命中的账号 ID（前置代理可按需对外隐藏）。
+pub const SELECTED_ACCOUNT_HEADER: &str = "x-kiro-account-id";
+
+/// 读取当前请求的 `x-kiro-session` 会话键（非协议请求或未携带该头时为 None）。
+pub fn current_session_key() -> Option<String> {
+    REQUEST_AFFINITY
+        .try_with(|ctx| ctx.session_key.clone())
+        .ok()
+        .flatten()
+}
+
+/// 记录本次请求最终选中的凭据 ID（跨账号重试时会覆盖为最新一次选中的 ID）。
+pub fn record_selected_account(account_id: &str) {
+    let _ = REQUEST_AFFINITY.try_with(|ctx| {
+        if let Ok(mut guard) = ctx.selected_account_id.lock() {
+            *guard = Some(account_id.to_string());
+        }
+    });
+}
+
+fn extract_session_key(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(SESSION_AFFINITY_HEADER)?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > 128 {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+async fn run_with_affinity(role: AuthRole, request: Request, next: Next) -> Response {
+    if role != AuthRole::Protocol {
+        return next.run(request).await;
+    }
+    let ctx = RequestAffinityCtx {
+        session_key: extract_session_key(request.headers()),
+        selected_account_id: Arc::new(std::sync::Mutex::new(None)),
+    };
+    let selected = ctx.selected_account_id.clone();
+    let mut response = REQUEST_AFFINITY.scope(ctx, next.run(request)).await;
+    if let Ok(guard) = selected.lock()
+        && let Some(ref cid) = *guard
+        && let Ok(val) = axum::http::HeaderValue::from_str(cid)
+    {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static(SELECTED_ACCOUNT_HEADER),
+            val,
+        );
+    }
+    response
+}
+
 /// 统一鉴权闸:提取 key(Authorization: Bearer > x-api-key > x-goog-api-key > query)。
 ///
 /// 判定顺序:
@@ -288,7 +352,7 @@ pub async fn require_api_key(
         && !expected.is_empty()
         && verify(key.as_deref(), expected)
     {
-        return next.run(request).await;
+        return run_with_affinity(auth.role, request, next).await;
     }
 
     // 本闸是否已配置鉴权(已配置 → 未命中凭据的请求必须 401;未配置 → 开放模式)。
@@ -377,7 +441,7 @@ pub async fn require_api_key(
                 if let Some(bound) = restricted_binding(bound_credential_ids) {
                     request.extensions_mut().insert(bound);
                 }
-                let response = next.run(request).await;
+                let response = run_with_affinity(auth.role, request, next).await;
                 // 把预留 guard 绑定到响应 body 的生命周期:body 全部发完(流式亦然)才释放预留。
                 return attach_reservation_to_response(response, reservation);
             }
@@ -392,7 +456,7 @@ pub async fn require_api_key(
         return unauthorized("invalid api key");
     }
     // 4) 本闸尚未配置鉴权(协议闸:主 key 与 store 全空;admin 闸:admin/主 key 全空)→ 开放模式。
-    next.run(request).await
+    run_with_affinity(auth.role, request, next).await
 }
 
 /// 该 store key 当前已花用量,按 limit_unit 归一(与消费上限同单位以便直接算术比较)。
@@ -2156,5 +2220,37 @@ mod tests {
         static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
         static WAKER: std::sync::OnceLock<Waker> = std::sync::OnceLock::new();
         WAKER.get_or_init(|| unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) })
+    }
+
+    #[tokio::test]
+    async fn protocol_middleware_propagates_session_key_and_writes_selected_account_header() {
+        async fn echo_session() -> String {
+            let s = current_session_key().unwrap_or_default();
+            record_selected_account("2");
+            s
+        }
+        let app = Router::new()
+            .route("/v1/messages", axum::routing::post(echo_session))
+            .layer(middleware::from_fn_with_state(
+                AuthState::global_only(Some("secret".into())),
+                require_api_key,
+            ));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("authorization", "Bearer secret")
+            .header(SESSION_AFFINITY_HEADER, "deadbeef01234567")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(SELECTED_ACCOUNT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&bytes[..], b"deadbeef01234567");
     }
 }

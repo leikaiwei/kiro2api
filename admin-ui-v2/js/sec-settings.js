@@ -159,7 +159,7 @@
     var g = el('div', 'form-group');
     g.appendChild(el('label', 'form-label', t('set.lbMode')));
     lbSelect = el('select', 'form-control');
-    [['priority', t('set.lbPriority')], ['balanced', t('set.lbBalanced')]].forEach(function (o) {
+    [['priority', t('set.lbPriority')], ['balanced', t('set.lbBalanced')], ['affinity', t('set.lbAffinity')]].forEach(function (o) {
       var opt = el('option', null, o[1]); opt.value = o[0]; lbSelect.appendChild(opt);
     });
     g.appendChild(lbSelect);

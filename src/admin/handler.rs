@@ -1028,16 +1028,16 @@ pub struct SetLoadBalancingRequest {
 }
 
 /// PUT `/api/admin/config/load-balancing`:切换负载均衡模式。
-/// 校验 mode ∈ {priority, balanced} → 写运行期 → 即时作用到池(set_mode)→ 原子落盘。
+/// 校验 mode ∈ {priority, balanced, affinity} → 写运行期 → 即时作用到池(set_mode)→ 原子落盘。
 /// 落盘失败:运行期已生效,记日志并返回 500(告知调用方持久化未成功)。
 pub async fn set_load_balancing(
     State(state): State<MessagesState>,
     Json(payload): Json<SetLoadBalancingRequest>,
 ) -> Response {
-    if payload.mode != "priority" && payload.mode != "balanced" {
+    if payload.mode != "priority" && payload.mode != "balanced" && payload.mode != "affinity" {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid mode", "valid": ["priority", "balanced"] })),
+            Json(json!({ "error": "invalid mode", "valid": ["priority", "balanced", "affinity"] })),
         )
             .into_response();
     }
@@ -1049,10 +1049,10 @@ pub async fn set_load_balancing(
     }
 
     // 即时作用到池。
-    let lb_mode = if payload.mode == "balanced" {
-        crate::kiro::pool::LbMode::Balanced
-    } else {
-        crate::kiro::pool::LbMode::Priority
+    let lb_mode = match payload.mode.as_str() {
+        "balanced" => crate::kiro::pool::LbMode::Balanced,
+        "affinity" => crate::kiro::pool::LbMode::Affinity,
+        _ => crate::kiro::pool::LbMode::Priority,
     };
     {
         let mut pool = state.pool.lock().await;
@@ -7541,5 +7541,23 @@ mod tests {
         assert_eq!(on_disk[0].nickname.as_deref(), Some("idc-account-1"));
         assert_eq!(on_disk[0].refresh_token, "fresh-rt-2");
         assert!(!on_disk[0].disabled);
+    }
+
+    /// 切换负载均衡模式到 affinity 应立即生效并持久化。
+    #[tokio::test]
+    async fn set_load_balancing_accepts_affinity_mode() {
+        let cfg = cfg_with_temp_creds();
+        let state = state_with(vec![cred("1"), cred("2")], cfg);
+        let app = admin_api_router(state.clone());
+        let (st, v) = send(
+            &app,
+            Method::PUT,
+            "/api/admin/config/load-balancing",
+            Some(r#"{"mode":"affinity"}"#),
+        )
+        .await;
+        assert_eq!(st, HttpStatusCode::OK, "{v}");
+        assert_eq!(v["mode"], "affinity");
+        assert_eq!(state.runtime_cfg.read().load_balancing_mode, "affinity");
     }
 }

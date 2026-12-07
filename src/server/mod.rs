@@ -477,7 +477,9 @@ pub fn build_router_with_persist_handles(
     let mut pool_inner = Pool::with_next_id(creds, LbMode::Priority, persisted_next_id);
     // RPM 限流与负载均衡模式均来自配置(默认无限 RPM/Priority,保持既有行为)。
     pool_inner.set_max_rpm(cfg.max_rpm_per_credential);
-    if cfg.load_balancing_mode.eq_ignore_ascii_case("balanced") {
+    if cfg.load_balancing_mode.eq_ignore_ascii_case("affinity") {
+        pool_inner.set_mode(LbMode::Affinity);
+    } else if cfg.load_balancing_mode.eq_ignore_ascii_case("balanced") {
         pool_inner.set_mode(LbMode::Balanced);
     }
     let pool = Arc::new(Mutex::new(pool_inner));

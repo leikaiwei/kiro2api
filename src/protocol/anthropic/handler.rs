@@ -1076,11 +1076,19 @@ pub(crate) async fn select_and_call_once(
     bound: Option<&BoundCredentialIds>,
 ) -> Result<(CallOutcome, String), (RelayError, Option<String>)> {
     // 1) 选账号(整条链路串行占锁,见 MessagesState 说明);排除本请求已试过的账号。
+    let session_key = crate::server::auth::current_session_key();
     let mut pool = state.pool.lock().await;
     let mut cred = pool
         // 按模型选号:跳过**已知不支持该模型**的账号,免得每次都拿一堆 FREE 号去撞 400。
-        .select_for_model(now_unix, exclude_ids, bound, Some(req.model.as_str()))
+        .select_for_model_with_session(
+            now_unix,
+            exclude_ids,
+            bound,
+            Some(req.model.as_str()),
+            session_key.as_deref(),
+        )
         .ok_or((RelayError::NoAccount, None))?;
+    crate::server::auth::record_selected_account(&cred.id);
 
     // 2) 即将过期 → 集中刷新并写回活池(不各自反复轮换令牌;见 kiro::ensure_fresh)。
     //    ensure_fresh 内部先释放再重取池锁,不跨网络 .await 持锁;这里为避免持有本
@@ -2265,13 +2273,21 @@ async fn handle_web_search(
     };
 
     // 选一个账号(MCP 也要凭据)。选不出就照常回 503,与数据面同一口径。
+    let session_key = crate::server::auth::current_session_key();
     let cred = {
         let mut pool = state.pool.lock().await;
-        pool.select_for_model(now_unix, &std::collections::HashSet::new(), bound, None)
+        pool.select_for_model_with_session(
+            now_unix,
+            &std::collections::HashSet::new(),
+            bound,
+            None,
+            session_key.as_deref(),
+        )
     };
     let Some(cred) = cred else {
         return RelayError::NoAccount.into_response();
     };
+    crate::server::auth::record_selected_account(&cred.id);
     let cred_id = cred.id.clone();
     let credential_id = credential_id_num(&cred_id);
 
