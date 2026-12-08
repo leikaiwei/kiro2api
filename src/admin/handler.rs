@@ -1237,7 +1237,7 @@ pub async fn server_info(State(state): State<MessagesState>) -> Json<ServerInfoR
 // ==========================================================================
 
 /// 本服务的 GitHub 仓库(用于查 Release 与生成更新/仓库链接)。
-const REPO_SLUG: &str = "xwteam/kiro2api";
+const REPO_SLUG: &str = "leikaiwei/kiro2api";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
