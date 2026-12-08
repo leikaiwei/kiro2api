@@ -25,6 +25,18 @@
   var api = K.api;
 
   var PAGE_SIZE = 10;
+  // 记住上次 IAM Identity Center 添加/登录时使用的起始 URL 与区域，避免每次重复复制
+  var IAM_START_URL_STORAGE_KEY = 'kiro2api_iam_sso_start_url';
+  var IAM_REGION_STORAGE_KEY = 'kiro2api_iam_sso_region';
+
+  function loadSavedPref(key) {
+    try { return (localStorage.getItem(key) || '').trim(); } catch (e) { return ''; }
+  }
+  function saveSavedPref(key, value) {
+    var v = (value || '').trim();
+    if (!v) return;
+    try { localStorage.setItem(key, v); } catch (e) {}
+  }
 
   // ---- ensure our stylesheet is present (we own css/sections-manage.css) ----
   (function ensureCss() {
@@ -2241,10 +2253,19 @@
     pI.appendChild(elI18n('p', 'mng-inline-note', 'login2.iamSsoDesc'));
     var piReplace = buildReplaceTargetField(initReplaceId);
     pI.appendChild(piReplace.group);
-    var piStartUrl = textField('login2.startUrl', '', 'login2.startUrlPh');
+    var savedStartUrl = loadSavedPref(IAM_START_URL_STORAGE_KEY);
+    var savedIamRegion = loadSavedPref(IAM_REGION_STORAGE_KEY) || 'us-east-1';
+    var piStartUrl = textField('login2.startUrl', savedStartUrl, 'login2.startUrlPh');
     pI.appendChild(piStartUrl.group);
-    var piRegion = regionField('login2.region', 'us-east-1', 'login2.regionPh');
+    var piRegion = regionField('login2.region', savedIamRegion, 'login2.regionPh');
     pI.appendChild(piRegion.group);
+    // 输入框失焦修改时即时记住非空起始 URL 与区域，避免中途关闭后再次复制
+    piStartUrl.input.addEventListener('change', function () {
+      saveSavedPref(IAM_START_URL_STORAGE_KEY, piStartUrl.input.value);
+    });
+    piRegion.input.addEventListener('change', function () {
+      saveSavedPref(IAM_REGION_STORAGE_KEY, piRegion.input.value);
+    });
     var piGet = elI18n('button', 'btn btn-primary', 'login2.startIamSso'); piGet.type = 'button';
     pI.appendChild(piGet);
     var piResult = el('div'); pI.appendChild(piResult);
@@ -2298,7 +2319,11 @@
     piGet.addEventListener('click', function () {
       piGet.disabled = true;
       piResult.innerHTML = '';
-      var payload = { startUrl: piStartUrl.input.value.trim(), region: piRegion.input.value.trim() || 'us-east-1' };
+      var startUrl = piStartUrl.input.value.trim();
+      var region = piRegion.input.value.trim() || 'us-east-1';
+      saveSavedPref(IAM_START_URL_STORAGE_KEY, startUrl);
+      saveSavedPref(IAM_REGION_STORAGE_KEY, region);
+      var payload = { startUrl: startUrl, region: region };
       if (piReplace.select.value) payload.replaceCredentialId = piReplace.select.value;
       api.post('/login/iam-sso/start', payload)
         .then(function (r) {

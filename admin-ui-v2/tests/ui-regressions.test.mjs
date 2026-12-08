@@ -305,7 +305,7 @@ function boot(file, sectionId, handler, opts) {
     window,
     document: dom.document,
     fetch: (opts && opts.fetch) || undefined,
-    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+    localStorage: (opts && opts.localStorage) || { getItem: () => null, setItem: () => {}, removeItem: () => {} }
   });
   return { dom, api, window, host, sections: window.K.sections };
 }
@@ -561,6 +561,101 @@ test('accounts: 清空昵称不能谎报"已保存"(后端把空串当作不修�
   const msgs = api._stats.toasts.map((x) => x.msg);
   assert.ok(msgs.indexOf('edit.cannotClear') >= 0, '应当明确告诉用户昵称无法清空');
   assert.ok(msgs.indexOf('acc.saved') < 0, '什么都没改却弹了"已保存"');
+});
+
+test('accounts: IAM SSO 起始 URL 与区域默认记住上次输入值，再次打开自动回填', async () => {
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k)
+  };
+  const posted = [];
+  const { dom, sections } = bootAccounts(accountsHandler((p, method, body) => {
+    if (p === '/login/iam-sso/start' && method === 'POST') {
+      posted.push(body);
+      return { sessionId: 'sess-1', authorizeUrl: 'https://example.com/auth' };
+    }
+    return undefined;
+  }), { localStorage: storage });
+  sections.accounts.onShow();
+  await settle(10);
+
+  const openIamModal = () => {
+    const items = dom.document.querySelectorAll('.add-menu button');
+    const iamItem = items.find((n) => !!n.querySelector('[data-i18n="login2.tabIamSso"]'));
+    assert.ok(iamItem, '添加账号菜单中应当存在 IAM Identity Center 项');
+    fire(iamItem, 'click');
+  };
+
+  // 第一次打开：输入起始 URL 和区域并提交
+  openIamModal();
+  let pane = dom.document.querySelector('.login-pane[data-pane="iam-sso"]');
+  assert.ok(pane, 'IAM SSO 面板应当存在');
+  let inputs = pane.querySelectorAll('input');
+  assert.equal(inputs[0].value, '', '首次打开起始 URL 应为空');
+  assert.equal(inputs[1].value, 'us-east-1', '首次打开默认区域应为 us-east-1');
+
+  inputs[0].value = '  https://d-0000000001.awsapps.com/start  ';
+  inputs[1].value = 'us-west-2';
+  const startBtn = pane.querySelectorAll('button').find((b) => b.getAttribute('data-i18n') === 'login2.startIamSso');
+  assert.ok(startBtn, '应当存在开始 IAM SSO 授权按钮');
+  fire(startBtn, 'click');
+  await settle(10);
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].startUrl, 'https://d-0000000001.awsapps.com/start');
+  assert.equal(posted[0].region, 'us-west-2');
+  assert.equal(store.get('kiro2api_iam_sso_start_url'), 'https://d-0000000001.awsapps.com/start');
+  assert.equal(store.get('kiro2api_iam_sso_region'), 'us-west-2');
+
+  // 清空输入框不应覆盖已记住的起始 URL
+  inputs[0].value = '   ';
+  fire(inputs[0], 'change');
+  assert.equal(store.get('kiro2api_iam_sso_start_url'), 'https://d-0000000001.awsapps.com/start');
+
+  // 关闭弹窗后再次打开，应自动回填上次的起始 URL 与区域
+  const closeBtn = dom.document.querySelector('.modal-close');
+  assert.ok(closeBtn, '应当存在关闭弹窗按钮');
+  fire(closeBtn, 'click');
+
+  openIamModal();
+  pane = dom.document.querySelector('.login-pane[data-pane="iam-sso"]');
+  inputs = pane.querySelectorAll('input');
+  assert.equal(inputs[0].value, 'https://d-0000000001.awsapps.com/start', '再次打开应自动回填上次起始 URL');
+  assert.equal(inputs[1].value, 'us-west-2', '再次打开应自动回填上次区域');
+});
+
+test('accounts: localStorage 不可用时 IAM SSO 弹窗仍可正常打开和提交', async () => {
+  const brokenStorage = {
+    getItem: () => { throw new Error('storage disabled'); },
+    setItem: () => { throw new Error('storage disabled'); },
+    removeItem: () => { throw new Error('storage disabled'); }
+  };
+  const posted = [];
+  const { dom, sections } = bootAccounts(accountsHandler((p, method, body) => {
+    if (p === '/login/iam-sso/start' && method === 'POST') {
+      posted.push(body);
+      return { sessionId: 'sess-2', authorizeUrl: 'https://example.com/auth' };
+    }
+    return undefined;
+  }), { localStorage: brokenStorage });
+  sections.accounts.onShow();
+  await settle(10);
+
+  const iamItem = dom.document.querySelectorAll('.add-menu button')
+    .find((n) => !!n.querySelector('[data-i18n="login2.tabIamSso"]'));
+  fire(iamItem, 'click');
+  const pane = dom.document.querySelector('.login-pane[data-pane="iam-sso"]');
+  const inputs = pane.querySelectorAll('input');
+  assert.equal(inputs[0].value, '');
+  inputs[0].value = 'https://d-0000000002.awsapps.com/start';
+  const startBtn = pane.querySelectorAll('button').find((b) => b.getAttribute('data-i18n') === 'login2.startIamSso');
+  fire(startBtn, 'click');
+  await settle(10);
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].startUrl, 'https://d-0000000002.awsapps.com/start');
 });
 
 // -------------------------------------------------------------- API 管理 ----
