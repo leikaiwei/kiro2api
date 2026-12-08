@@ -265,7 +265,7 @@ pub fn hub_to_responses(resp: MessagesResponse, created_at: u64) -> ResponseObje
         );
     }
 
-    let input_tokens = resp.usage.input_tokens;
+    let input_tokens = resp.usage.total_input_tokens();
     let output_tokens = resp.usage.output_tokens;
     let usage = ResponsesUsage {
         input_tokens,
@@ -607,6 +607,7 @@ mod tests {
             usage: crate::protocol::anthropic::types::Usage {
                 input_tokens: 3,
                 output_tokens: 5,
+                ..Default::default()
             },
         };
         let out = hub_to_responses(resp, 1_700_000_000);
@@ -642,6 +643,7 @@ mod tests {
             usage: crate::protocol::anthropic::types::Usage {
                 input_tokens: 10,
                 output_tokens: 2,
+                ..Default::default()
             },
         };
         let out = hub_to_responses(resp, 1_700_000_000);
@@ -706,6 +708,7 @@ mod tests {
                 usage: crate::protocol::anthropic::types::Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
             };
             let out = hub_to_responses(resp, 1_700_000_000);
@@ -736,6 +739,7 @@ mod tests {
             usage: crate::protocol::anthropic::types::Usage {
                 input_tokens: 1,
                 output_tokens: 1,
+                ..Default::default()
             },
         };
         let out = hub_to_responses(resp, 1_700_000_000);
@@ -759,6 +763,7 @@ mod tests {
             usage: crate::protocol::anthropic::types::Usage {
                 input_tokens: 1,
                 output_tokens: 1,
+                ..Default::default()
             },
         };
         let out = hub_to_responses(resp, 1_700_000_000);

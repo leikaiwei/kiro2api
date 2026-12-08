@@ -1549,6 +1549,7 @@ pub fn kiro_events_to_anthropic(frames: &[Message], model: &str) -> MessagesResp
         usage: Usage {
             input_tokens,
             output_tokens,
+            ..Default::default()
         },
     }
 }

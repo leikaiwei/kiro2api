@@ -370,7 +370,7 @@ pub fn hub_to_gemini(resp: MessagesResponse) -> GenerateContentResponse {
         index: 0,
     };
 
-    let prompt_token_count = resp.usage.input_tokens;
+    let prompt_token_count = resp.usage.total_input_tokens();
     let candidates_token_count = resp.usage.output_tokens;
     let usage_metadata = Some(UsageMetadata {
         prompt_token_count,
@@ -1038,6 +1038,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 3,
                 output_tokens: 5,
+                ..Default::default()
             },
         };
         let gemini = hub_to_gemini(resp);
@@ -1069,6 +1070,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 10,
                 output_tokens: 2,
+                ..Default::default()
             },
         };
         let gemini = hub_to_gemini(resp);

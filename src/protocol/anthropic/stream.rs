@@ -20,6 +20,25 @@ impl SseEvent {
 
 /// `message_start`:含空 content 与初始 usage(output_tokens 恒 0)。
 pub fn message_start(id: &str, model: &str, input_tokens: u32) -> SseEvent {
+    message_start_with_cache(id, model, input_tokens, 0, 0)
+}
+
+/// `message_start`:带标准四项缓存字段的初始 usage（`output_tokens` 恒 0）。
+pub fn message_start_with_cache(
+    id: &str,
+    model: &str,
+    input_tokens: u32,
+    cache_creation_input_tokens: u32,
+    cache_read_input_tokens: u32,
+) -> SseEvent {
+    let mut usage = json!({
+        "input_tokens": input_tokens,
+        "output_tokens": 0,
+    });
+    if cache_creation_input_tokens > 0 || cache_read_input_tokens > 0 {
+        usage["cache_creation_input_tokens"] = json!(cache_creation_input_tokens);
+        usage["cache_read_input_tokens"] = json!(cache_read_input_tokens);
+    }
     SseEvent::new(
         "message_start",
         json!({
@@ -27,7 +46,7 @@ pub fn message_start(id: &str, model: &str, input_tokens: u32) -> SseEvent {
             "message": {
                 "id": id, "type": "message", "role": "assistant", "model": model,
                 "content": [], "stop_reason": null, "stop_sequence": null,
-                "usage": { "input_tokens": input_tokens, "output_tokens": 0 }
+                "usage": usage
             }
         }),
     )
@@ -117,6 +136,37 @@ pub fn message_delta(stop_reason: &str, output_tokens: u32) -> SseEvent {
     )
 }
 
+/// `message_delta`:终止原因 + 完整标准四项 usage + 可选上游 `credits_used`。
+pub fn message_delta_with_usage(
+    stop_reason: &str,
+    input_tokens: u32,
+    output_tokens: u32,
+    cache_creation_input_tokens: u32,
+    cache_read_input_tokens: u32,
+    credits_used: Option<f64>,
+) -> SseEvent {
+    let mut usage = json!({
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_creation_input_tokens": cache_creation_input_tokens,
+        "cache_read_input_tokens": cache_read_input_tokens,
+    });
+    if let Some(cr) = credits_used
+        && cr.is_finite()
+        && cr >= 0.0
+    {
+        usage["credits_used"] = json!(cr);
+    }
+    SseEvent::new(
+        "message_delta",
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": stop_reason, "stop_sequence": null },
+            "usage": usage
+        }),
+    )
+}
+
 /// `message_stop`。
 pub fn message_stop() -> SseEvent {
     SseEvent::new("message_stop", json!({ "type": "message_stop" }))
@@ -194,5 +244,23 @@ mod tests {
         assert_eq!(md["usage"]["output_tokens"], 3);
         assert_eq!(parse(&message_stop())["type"], "message_stop");
         assert_eq!(parse(&ping())["type"], "ping");
+    }
+
+    #[test]
+    fn message_start_and_delta_include_cache_and_credits() {
+        let s = message_start_with_cache("msg_1", "claude-sonnet-5-5", 10, 500, 2000);
+        let vs = parse(&s);
+        assert_eq!(vs["message"]["usage"]["input_tokens"], 10);
+        assert_eq!(vs["message"]["usage"]["cache_creation_input_tokens"], 500);
+        assert_eq!(vs["message"]["usage"]["cache_read_input_tokens"], 2000);
+        assert_eq!(vs["message"]["usage"]["output_tokens"], 0);
+
+        let d = message_delta_with_usage("end_turn", 10, 88, 500, 2000, Some(0.42));
+        let vd = parse(&d);
+        assert_eq!(vd["usage"]["input_tokens"], 10);
+        assert_eq!(vd["usage"]["output_tokens"], 88);
+        assert_eq!(vd["usage"]["cache_creation_input_tokens"], 500);
+        assert_eq!(vd["usage"]["cache_read_input_tokens"], 2000);
+        assert_eq!(vd["usage"]["credits_used"], 0.42);
     }
 }

@@ -411,7 +411,7 @@ pub fn hub_to_openai(resp: MessagesResponse, created: u64) -> ChatCompletion {
         finish_reason,
     };
 
-    let prompt_tokens = resp.usage.input_tokens;
+    let prompt_tokens = resp.usage.total_input_tokens();
     let completion_tokens = resp.usage.output_tokens;
     let usage = OpenAiUsage {
         prompt_tokens,
@@ -906,6 +906,7 @@ mod tests {
             usage: crate::protocol::anthropic::types::Usage {
                 input_tokens: 3,
                 output_tokens: 5,
+                ..Default::default()
             },
         };
         let completion = hub_to_openai(resp, 1_700_000_000);
@@ -932,6 +933,7 @@ mod tests {
             usage: crate::protocol::anthropic::types::Usage {
                 input_tokens: 10,
                 output_tokens: 2,
+                ..Default::default()
             },
         };
         let completion = hub_to_openai(resp, 1_700_000_000);

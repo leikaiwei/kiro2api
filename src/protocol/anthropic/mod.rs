@@ -1,4 +1,5 @@
 //! Anthropic 协议 DTO 与处理器。
+pub mod cache_estimator;
 pub mod handler;
 pub mod stream;
 pub mod types;

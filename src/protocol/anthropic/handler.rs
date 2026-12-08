@@ -1542,9 +1542,29 @@ pub async fn relay_core_outcome(
     } else {
         out.usage.input_tokens
     };
-    // **同一个数也要回给客户端**。此前估算只喂了计费,响应里的 `usage.input_tokens` 仍是 0 ——
-    // 客户端拿它算成本、算上下文占用,看到的是"这次请求没有输入",与事实和我们自己的账都对不上。
-    out.usage.input_tokens = input_tokens;
+    let header_session = crate::server::auth::current_session_key();
+    let cache_ctx = super::cache_estimator::CacheEstimateContext::prepare(
+        credential_id,
+        &req,
+        header_session.as_deref(),
+        input_tokens,
+        now_unix,
+    );
+    let bd = cache_ctx.finalize(
+        input_tokens,
+        out.usage.output_tokens,
+        cache_read,
+        cache_creation,
+        credits,
+        now_unix,
+    );
+    // 返回标准 Anthropic 四项（总输入严格守恒）+ 可选 credits_used（供上游网关按 Kiro 积分结算）
+    out.usage.input_tokens = bd.input_tokens;
+    out.usage.cache_creation_input_tokens = Some(bd.cache_creation_input_tokens);
+    out.usage.cache_read_input_tokens = Some(bd.cache_read_input_tokens);
+    out.usage.credits_used = credits.filter(|c| c.is_finite() && *c >= 0.0);
+    let final_cache_read = cache_read.or_else(|| (bd.cache_read_input_tokens > 0).then_some(bd.cache_read_input_tokens as i32));
+    let final_cache_creation = cache_creation.or_else(|| (bd.cache_creation_input_tokens > 0).then_some(bd.cache_creation_input_tokens as i32));
     let estimated_cost = crate::stats::pricing::calculate_cost(
         &req.model,
         input_tokens as i32,
@@ -1562,8 +1582,8 @@ pub async fn relay_core_outcome(
             estimated_cost,
             credits,
             client_ip,
-            cache_read,
-            cache_creation,
+            final_cache_read,
+            final_cache_creation,
             Some(latency_ms),
             now_unix as i64,
         )
@@ -1602,6 +1622,9 @@ struct StreamUsageGuard {
     /// 等于把成本里通常更大的那一半整个抹掉,按 USD 设的上限因此系统性偏松。非流式那条路
     /// 早就补了估算,流式却一直没有,两条路的账对不上。
     estimated_input_tokens: u32,
+    /// 估算缓存读/写 token（上游不返时由 cache_estimator 估算填充）。
+    estimated_cache_read: Option<i32>,
+    estimated_cache_creation: Option<i32>,
     /// 末次 meteringEvent 的真实计费(有则优先于字符估算)。
     metering: Option<crate::kiro::convert::MeteringUsage>,
     /// 已记账标记:避免正常收尾 + Drop 双写。
@@ -1676,11 +1699,13 @@ impl StreamUsageGuard {
         let cache_read = self
             .metering
             .as_ref()
-            .and_then(|m| m.cache_read_input_tokens);
+            .and_then(|m| m.cache_read_input_tokens)
+            .or(self.estimated_cache_read);
         let cache_creation = self
             .metering
             .as_ref()
-            .and_then(|m| m.cache_creation_input_tokens);
+            .and_then(|m| m.cache_creation_input_tokens)
+            .or(self.estimated_cache_creation);
         // estimated_cost 按定价表由两侧 token 换算(见 stats::pricing)。
         let estimated_cost =
             crate::stats::pricing::calculate_cost(&self.model, input_tokens, output_tokens);
@@ -1828,6 +1853,15 @@ pub async fn relay_stream_attributed(
     // 输入 token 估算必须在这里算:req 随后被移进流闭包,之后就取不到了。
     // 上游只回 credits 不回 token 计量,故 input 全靠这一份估算——不算就恒为 0。
     let estimated_input = estimate_request_input_tokens_weighted(&req);
+    let header_session = crate::server::auth::current_session_key();
+    let cache_ctx = super::cache_estimator::CacheEstimateContext::prepare(
+        credential_id,
+        &req,
+        header_session.as_deref(),
+        estimated_input,
+        now_unix,
+    );
+    let initial_cache_bd = cache_ctx.initial_breakdown();
 
     // 块索引状态机(照 Anthropic 公开流式规范;Kiro toolUseEvent 帧序照真机观测):
     // 不变量 = 同一时刻至多一个内容块打开(先关后开);每块分配唯一递增 index;
@@ -1853,6 +1887,8 @@ pub async fn relay_stream_attributed(
             cjk_chars: 0,
             other_chars: 0,
             estimated_input_tokens: estimated_input,
+            estimated_cache_read: None,
+            estimated_cache_creation: None,
             metering: None,
             recorded: false,
             latency_ms: Some(latency_ms),
@@ -1861,11 +1897,16 @@ pub async fn relay_stream_attributed(
             failure_logged: false,
             has_output: false,
         };
+        let mut cache_ctx = Some(cache_ctx);
 
-        // `message_start` 里的 input_tokens 此前硬编码 0 —— 客户端从这里读输入用量,
-        // 于是看到的是"这次请求没有输入"。上游不回报 token 计量,估算就是我们能给的最好答案,
-        // 且与记账用的是同一个数(不会出现"账单说有、响应说没有")。
-        yield Ok(to_event(stream::message_start(&id, &model, estimated_input)));
+        // `message_start` 下发初始估算四项（总输入守恒），流结束时在 `message_delta` 结合 credits_used 定稿。
+        yield Ok(to_event(stream::message_start_with_cache(
+            &id,
+            &model,
+            initial_cache_bd.input_tokens,
+            initial_cache_bd.cache_creation_input_tokens,
+            initial_cache_bd.cache_read_input_tokens,
+        )));
 
         let mut dec = StreamDecoder::new();
         // 预读阶段已经从连接上取走的字节:先喂回解码器,由下面的循环照常消化 ——
@@ -2125,7 +2166,50 @@ pub async fn relay_stream_attributed(
                 .as_ref()
                 .and_then(|m| m.output_tokens)
                 .unwrap_or(usage_guard.estimated_output_tokens() as u32);
-            yield Ok(to_event(stream::message_delta(stop_reason, output_tokens)));
+            let actual_total_input = usage_guard
+                .metering
+                .as_ref()
+                .and_then(|m| m.input_tokens)
+                .unwrap_or(estimated_input);
+            let credits = usage_guard
+                .metering
+                .as_ref()
+                .map(|m| m.credits)
+                .filter(|c| c.is_finite() && *c >= 0.0);
+            let up_read = usage_guard
+                .metering
+                .as_ref()
+                .and_then(|m| m.cache_read_input_tokens);
+            let up_create = usage_guard
+                .metering
+                .as_ref()
+                .and_then(|m| m.cache_creation_input_tokens);
+            let final_bd = if let Some(ctx) = cache_ctx.take() {
+                ctx.finalize(
+                    actual_total_input,
+                    output_tokens,
+                    up_read,
+                    up_create,
+                    credits,
+                    now_unix,
+                )
+            } else {
+                initial_cache_bd
+            };
+            if final_bd.cache_read_input_tokens > 0 {
+                usage_guard.estimated_cache_read = Some(final_bd.cache_read_input_tokens as i32);
+            }
+            if final_bd.cache_creation_input_tokens > 0 {
+                usage_guard.estimated_cache_creation = Some(final_bd.cache_creation_input_tokens as i32);
+            }
+            yield Ok(to_event(stream::message_delta_with_usage(
+                stop_reason,
+                final_bd.input_tokens,
+                output_tokens,
+                final_bd.cache_creation_input_tokens,
+                final_bd.cache_read_input_tokens,
+                credits,
+            )));
             yield Ok(to_event(stream::message_stop()));
         }
 

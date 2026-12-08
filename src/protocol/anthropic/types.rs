@@ -198,11 +198,27 @@ pub enum OutBlock {
     },
 }
 
-/// token 用量。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// token 用量（含 Anthropic Prompt Caching 标准字段与可选上游积分字段）。
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u32>,
+    /// 上游 Kiro 真实积分消耗（供上层网关按积分结算，网关侧下发最终客户端前可剥离）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_used: Option<f64>,
+}
+
+impl Usage {
+    /// 总输入 token（未缓存输入 + 缓存写 + 缓存读），供 OpenAI/Gemini 等按总输入计口径的协议转换使用。
+    pub fn total_input_tokens(&self) -> u32 {
+        self.input_tokens
+            .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
+            .saturating_add(self.cache_read_input_tokens.unwrap_or(0))
+    }
 }
 
 /// `POST /v1/messages/count_tokens` 响应体(照 Anthropic 公开规范形状)。
@@ -289,6 +305,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 1,
                 output_tokens: 2,
+                ..Default::default()
             },
         };
         let v = serde_json::to_value(&resp).expect("序列化失败");
