@@ -379,7 +379,7 @@ pub fn status_reason_from_body(body: &str) -> StatusReason {
     let lower = body.to_ascii_lowercase();
     if lower.contains("suspend") {
         StatusReason::Banned
-    } else if lower.contains("quota") {
+    } else if body_signals_quota(body) {
         StatusReason::QuotaExhausted
     } else if lower.contains("expired") {
         StatusReason::TokenExpired
@@ -596,6 +596,10 @@ pub struct AccountStat {
     pub status_reason: &'static str,
     /// 当前实时 RPM:近 RPM_WINDOW_SECS 秒内被 select 选中的次数(展示"RPM"用)。
     pub rpm: u32,
+    /// 配额恢复时刻(unix 秒,来自上游 nextResetAt 或按月兜底)。
+    pub quota_reset_unix: Option<u64>,
+    /// 当前时刻是否仍处于配额耗尽期内(`quota_reset_unix > now_unix`)。
+    pub quota_exhausted: bool,
 }
 
 /// 账号池。
@@ -784,6 +788,29 @@ impl Pool {
         if let Some(e) = self.find(id) {
             e.cred.quota_reset_unix = Some(reset_unix);
         }
+    }
+
+    /// 实时余额确认仍有额度时,清除残留的配额耗尽标记。
+    ///
+    /// 安全边界:
+    /// - 绝不改动持久化 `cred.disabled`(管理员手动禁用 / AuthInvalid 永久禁用仍保持禁用);
+    /// - 仅在非持久化禁用且非封禁状态下同步解除因配额触发的内存态 `e.disabled`;
+    /// - 返回是否改动了落盘字段(`quota_reset_unix` 或 `cred.status_reason`),供调用方决定是否落盘。
+    pub fn clear_quota_exhaustion(&mut self, id: &str) -> bool {
+        let Some(e) = self.find(id) else {
+            return false;
+        };
+        let had_quota_reset = e.cred.quota_reset_unix.take().is_some();
+        let mut persisted_changed = had_quota_reset;
+        if e.status_reason == StatusReason::QuotaExhausted {
+            e.set_status_reason(StatusReason::None);
+            persisted_changed = true;
+        }
+        // 仅恢复因配额耗尽触发的内存态停用,绝不误放行手动禁用或封禁账号
+        if had_quota_reset && !e.cred.disabled && e.status_reason != StatusReason::Banned {
+            e.disabled = false;
+        }
+        persisted_changed
     }
 
     /// 记下"这个账号不支持这个模型"。见 [`Entry::unsupported_models`]。
@@ -1377,6 +1404,13 @@ impl Pool {
         if let Some(e) = self.find(id) {
             e.disabled = disabled;
             e.cred.disabled = disabled;
+            // 管理员显式启用时一并清除残留配额锁定,避免面板显示已启用但调度仍跳过
+            if !disabled {
+                e.cred.quota_reset_unix = None;
+                if e.status_reason == StatusReason::QuotaExhausted {
+                    e.set_status_reason(StatusReason::None);
+                }
+            }
             true
         } else {
             false
@@ -1479,6 +1513,10 @@ impl Pool {
                     // 内存态停用照旧(本进程内立刻不再选它)。
                     e.disabled = true;
                     e.strikes = 0;
+                    // 若调用方未给出更明确的封禁结论,默认归因为 QuotaExhausted,避免面板无原因可看
+                    if reason == StatusReason::None && e.status_reason != StatusReason::Banned {
+                        e.set_status_reason(StatusReason::QuotaExhausted);
+                    }
                     // 再记一个**落盘**的恢复时刻:重启后不必重新学"谁没额度",
                     // 到点自动回池。恢复时刻优先用上游给的真值(见 `set_quota_reset`),
                     // 这里没有真值可用时按"下月一号 00:00 UTC"估 —— 上游的计费周期就是月度,
@@ -1547,6 +1585,8 @@ impl Pool {
                 strikes: e.strikes,
                 status_reason: e.status_reason.as_str(),
                 rpm: Self::window_count(e, now_unix),
+                quota_reset_unix: e.cred.quota_reset_unix,
+                quota_exhausted: Self::quota_still_exhausted(e, now_unix),
             })
             .collect()
     }
@@ -3227,5 +3267,87 @@ mod tests {
         c.kiro_api_key = Some("ksk_abc".into());
         let p = Pool::new(vec![c], LbMode::Priority);
         assert_eq!(p.active_count(0), 1);
+    }
+
+    #[test]
+    fn status_reason_from_body_recognizes_monthly_request_count() {
+        assert_eq!(
+            status_reason_from_body(r#"{"reason":"MONTHLY_REQUEST_COUNT"}"#),
+            StatusReason::QuotaExhausted
+        );
+        assert_eq!(
+            status_reason_from_body(r#"{"message":"You have reached the limit"}"#),
+            StatusReason::QuotaExhausted
+        );
+    }
+
+    #[test]
+    fn quota_failure_marks_reason_and_exposes_quota_exhausted_after_restart() {
+        let now = 1_765_350_000;
+        let mut p = Pool::new(vec![cred("a", 1)], LbMode::Priority);
+        p.report_failure("a", FailureKind::Quota, now);
+        let st = &p.stats(now)[0];
+        assert!(st.disabled);
+        assert!(st.quota_exhausted);
+        assert!(st.quota_reset_unix.is_some_and(|t| t > now));
+        assert_eq!(st.status_reason, "quota");
+
+        // 模拟进程重启:落盘凭据里 disabled 仍为 false,但 quota_reset_unix 保留
+        let restarted = Pool::new(p.snapshot_credentials(), LbMode::Priority);
+        assert_eq!(restarted.active_count(now), 0, "未到恢复时刻不得参与调度");
+        let st2 = &restarted.stats(now)[0];
+        assert!(!st2.disabled);
+        assert!(st2.quota_exhausted, "重启后管理接口仍须暴露配额耗尽状态");
+        assert_eq!(st2.status_reason, "quota");
+    }
+
+    #[test]
+    fn clear_quota_exhaustion_restores_quota_stopped_but_respects_disable_and_ban() {
+        let now = 1_765_350_000;
+        let mut p = Pool::new(
+            vec![cred("quota", 1), cred("manual", 1), cred("banned", 1)],
+            LbMode::Priority,
+        );
+        // 1) quota:因配额耗尽被内存停用并写 quota_reset_unix
+        p.report_failure("quota", FailureKind::Quota, now);
+        // 2) manual:管理员手动禁用 + 挂了 quota_reset_unix
+        p.set_disabled("manual", true);
+        p.set_quota_reset("manual", now + 3_600);
+        // 3) banned:上游封禁 + 挂了 quota_reset_unix
+        p.report_failure_with_reason("banned", FailureKind::Quota, StatusReason::Banned, now);
+
+        assert!(p.clear_quota_exhaustion("quota"));
+        assert!(p.clear_quota_exhaustion("manual"));
+        assert!(p.clear_quota_exhaustion("banned"));
+        // 再次调用应无落盘变动
+        assert!(!p.clear_quota_exhaustion("quota"));
+
+        let stats = p.stats(now);
+        let q = stats.iter().find(|s| s.id == "quota").unwrap();
+        assert!(!q.disabled && !q.quota_exhausted && q.quota_reset_unix.is_none());
+        assert_eq!(q.status_reason, "none");
+
+        let m = stats.iter().find(|s| s.id == "manual").unwrap();
+        assert!(m.disabled, "手动禁用账号绝不能因查余额自动复活");
+        assert!(m.quota_reset_unix.is_none());
+
+        let b = stats.iter().find(|s| s.id == "banned").unwrap();
+        assert_eq!(b.status_reason, "banned", "封禁账号绝不能清掉封禁结论");
+        assert!(b.disabled, "封禁账号绝不能因查余额自动复活");
+
+        assert_eq!(p.active_count(now), 1, "仅 quota 账号应恢复可选");
+        assert_eq!(p.select(now).unwrap().id, "quota");
+    }
+
+    #[test]
+    fn set_disabled_false_clears_quota_reset() {
+        let now = 1_765_350_000;
+        let mut p = Pool::new(vec![cred("a", 1)], LbMode::Priority);
+        p.report_failure("a", FailureKind::Quota, now);
+        assert_eq!(p.active_count(now), 0);
+        assert!(p.set_disabled("a", false));
+        assert_eq!(p.active_count(now), 1, "显式启用应清掉配额锁定并立即可选");
+        assert!(p.snapshot_credentials()[0].quota_reset_unix.is_none());
+        assert_eq!(p.stats(now)[0].status_reason, "none");
     }
 }

@@ -49,7 +49,7 @@ fn unix_to_rfc3339(secs: u64) -> Option<String> {
 fn health_status(a: &AccountStat) -> &'static str {
     if a.disabled {
         "disabled"
-    } else if a.status_reason == "banned" || a.in_cooldown {
+    } else if a.status_reason == "banned" || a.quota_exhausted || a.in_cooldown {
         "unhealthy"
     } else if a.strikes > 0 {
         "warning"
@@ -92,6 +92,9 @@ pub struct CredentialStatusItem {
     /// 取自限流事件日志本身,**不是**累计失败数。曾经装的是后者,于是被上游封禁的账号
     /// 在面板上显示成「限流 1」——把"账号被停用、需联系客服"错报成"歇一会儿就好"。
     pub throttle_count: u64,
+    /// 配额恢复时刻(RFC3339 UTC);仅在账号仍处于配额耗尽期时输出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_reset_at: Option<String>,
 }
 
 /// 凭据状态汇总响应,camelCase 对齐前端 `CredentialsStatusResponse`。
@@ -111,6 +114,17 @@ pub struct CredentialsStatusResponse {
 /// 被上游**封禁**的账号在面板上显示为「限流 1」,而「失败」列是 0 —— 两个数都在说假话,
 /// 且都指向错误的排查方向。现在各归其位:失败=累计失败数,限流=真的限流事件条数。
 fn account_to_item(a: &AccountStat, throttles: u64) -> CredentialStatusItem {
+    // 处于配额耗尽期且未标记更具体原因(如 banned)时,展示原因统一补齐为 "quota"
+    let status_reason = if a.quota_exhausted && a.status_reason == "none" {
+        "quota"
+    } else {
+        a.status_reason
+    };
+    let quota_reset_at = if a.quota_exhausted {
+        a.quota_reset_unix.and_then(unix_to_rfc3339)
+    } else {
+        None
+    };
     CredentialStatusItem {
         id: id_as_number(&a.id),
         priority: a.priority as i64,
@@ -127,8 +141,9 @@ fn account_to_item(a: &AccountStat, throttles: u64) -> CredentialStatusItem {
         last_used_at: unix_to_rfc3339(a.last_used_unix),
         has_proxy: a.has_proxy,
         health_status: health_status(a),
-        status_reason: a.status_reason,
+        status_reason,
         throttle_count: throttles,
+        quota_reset_at,
     }
 }
 
@@ -2258,19 +2273,30 @@ impl BalanceView {
     }
 }
 
+/// `GET /api/admin/credentials/{id}/balance` 查询参数。
+#[derive(Debug, Default, Deserialize)]
+pub struct BalanceQuery {
+    /// 显式强制绕过 5 分钟余额缓存实拉上游(`?refresh=true`)。
+    #[serde(default)]
+    pub refresh: bool,
+}
+
 /// `GET /api/admin/credentials/{id}/balance`
 /// 单个凭据的上游剩余额度(getUsageLimits)。命中 5 分钟 TTL 缓存直接返回;
-/// miss/过期则实拉上游、归约成快照回填缓存再返回。
+/// 携带 `refresh=true` 或 miss/过期则实拉上游、归约成快照回填缓存再返回。
 ///
 /// 存在性判定走**内存池**(令牌由 `ensure_fresh` 从活池取,本模块不外泄也不改池)。
 /// 未知 id → 404;上游失败 → 502(不落缓存,前端"全局积分"侧静默跳过该项)。
 pub async fn credential_balance(
     State(state): State<MessagesState>,
     Path(id): Path<String>,
+    Query(query): Query<BalanceQuery>,
 ) -> Response {
     let now = now_unix();
-    // 先查缓存
-    if let Some(snap) = state.balance.get_fresh(&id, now).await {
+    // 未显式要求刷新时先查缓存
+    if !query.refresh
+        && let Some(snap) = state.balance.get_fresh(&id, now).await
+    {
         return Json(BalanceView::from_snapshot(&id, &snap)).into_response();
     }
     // miss/过期:先确认该 id 存在,保持"未知 id → 404"的既有语义。
@@ -2303,19 +2329,33 @@ pub async fn credential_balance(
     {
         Ok(resp) => {
             let snap = crate::balance::BalanceSnapshot::from_response(&resp, now);
-            // 顺手把上游给的**真实**配额恢复时刻记进池并落盘:比按月估的准。
-            // 额度已用尽时才记 —— 还有额度的账号不该被打上"等到某时才可用"的标记。
-            if snap.remaining <= 0.0
-                && let Some(reset) = snap.next_reset_at
-                && reset > now as i64
-            {
+            let mut need_persist = false;
+            if snap.remaining <= 0.0 {
+                // 额度已用尽:把上游给的真实恢复时刻记进池并落盘,比按月兜底更准。
+                if let Some(reset) = snap.next_reset_at
+                    && reset > now as i64
                 {
                     let mut pool = state.pool.lock().await;
                     pool.set_quota_reset(&id, reset as u64);
+                    need_persist = true;
                 }
-                if let Err(e) = persist_pool_credentials(&state).await {
-                    tracing::warn!(error = %e, "配额恢复时刻落盘失败");
+            } else {
+                // 实时余额确认仍有剩余额度:自动清除残留的配额耗尽标记(避免偶发 402 锁死整月)。
+                let cleared = {
+                    let mut pool = state.pool.lock().await;
+                    pool.clear_quota_exhaustion(&id)
+                };
+                if cleared {
+                    tracing::info!(
+                        credential_id = %id,
+                        remaining = snap.remaining,
+                        "实时余额确认仍有额度,已自动清除配额耗尽标记"
+                    );
+                    need_persist = true;
                 }
+            }
+            if need_persist && let Err(e) = persist_pool_credentials(&state).await {
+                tracing::warn!(error = %e, "配额状态更新落盘失败");
             }
             state.balance.put(id.clone(), snap.clone()).await;
             Json(BalanceView::from_snapshot(&id, &snap)).into_response()
@@ -7559,5 +7599,71 @@ mod tests {
         assert_eq!(st, HttpStatusCode::OK, "{v}");
         assert_eq!(v["mode"], "affinity");
         assert_eq!(state.runtime_cfg.read().load_balancing_mode, "affinity");
+    }
+
+    /// 进程重启后 disabled=false 但仍带未来 quota_reset_unix 的账号,管理接口必须报
+    /// healthStatus=unhealthy + statusReason=quota + quotaResetAt,不得假报 healthy。
+    #[tokio::test]
+    async fn credentials_endpoint_marks_quota_exhausted_account_unhealthy_after_restart() {
+        let now = super::now_unix();
+        let mut c = cred("2");
+        c.disabled = false;
+        c.quota_reset_unix = Some(now + 86_400);
+        let state = state_with(vec![c], Config::default());
+        let app = admin_api_router(state);
+        let (st, v) = send(&app, Method::GET, "/api/admin/credentials", None).await;
+        assert_eq!(st, HttpStatusCode::OK, "{v}");
+        assert_eq!(v["available"], 0, "配额锁定期内可用数必须为 0:{v}");
+        let item = &v["credentials"][0];
+        assert_eq!(item["disabled"], false);
+        assert_eq!(
+            item["healthStatus"], "unhealthy",
+            "配额未到恢复时刻不得显示 healthy:{v}"
+        );
+        assert_eq!(item["statusReason"], "quota");
+        assert!(
+            item["quotaResetAt"].as_str().is_some_and(|s| s.ends_with('Z')),
+            "应返回 RFC3339 配额恢复时间:{v}"
+        );
+    }
+
+    /// 携带 `?refresh=true` 必须绕过 5 分钟余额缓存实拉上游。
+    #[tokio::test]
+    async fn balance_endpoint_refresh_query_bypasses_fresh_cache() {
+        let dir = tmp_dir("balance_refresh_bypass");
+        let state = state_with_data_dir_creds(&dir, vec![unreachable_cred("7")]);
+        let now = super::now_unix();
+        state
+            .balance
+            .put(
+                "7",
+                crate::balance::BalanceSnapshot {
+                    subscription_title: Some("KIRO PRO+".into()),
+                    current_usage: 10.0,
+                    usage_limit: 100.0,
+                    remaining: 90.0,
+                    usage_percentage: 10.0,
+                    next_reset_at: Some((now + 3600) as i64),
+                    fetched_at_unix: now,
+                },
+            )
+            .await;
+        let app = admin_api_router(state);
+        // 不带 refresh 命中缓存返回 200
+        let (st_cached, _) = send(&app, Method::GET, "/api/admin/credentials/7/balance", None).await;
+        assert_eq!(st_cached, HttpStatusCode::OK);
+        // 带 refresh=true 绕过缓存去打不可达上游,返回 502
+        let (st_fresh, _) = send(
+            &app,
+            Method::GET,
+            "/api/admin/credentials/7/balance?refresh=true",
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_fresh,
+            HttpStatusCode::BAD_GATEWAY,
+            "refresh=true 必须绕过缓存实拉上游"
+        );
     }
 }

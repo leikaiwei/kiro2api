@@ -514,7 +514,7 @@ fn strongest(a: FailureKind, b: FailureKind) -> FailureKind {
     }
 }
 
-/// 数据面失败:分类 + **上游原始响应体**(可能为空:传输层失败或 429 端点回退时没读体)。
+/// 数据面失败:分类 + **上游原始响应体**(可能为空:仅传输层失败无 HTTP 响应时为空)。
 ///
 /// 之前只回 `FailureKind`,响应体分类完就丢,于是失败日志里的"详情"列在生产恒为空 ——
 /// 运维点开只看到一个 `—`,真正的上游错误信息(权限不足?模型不可用?令牌失效?)只存在于
@@ -526,16 +526,7 @@ pub struct DataPlaneFailure {
     pub body: String,
 }
 
-impl DataPlaneFailure {
-    fn bare(kind: FailureKind) -> Self {
-        Self {
-            kind,
-            body: String::new(),
-        }
-    }
-}
-
-/// 内部:按给定端点列表尝试,429 回退下一个;返回 Response 或分类失败(带响应体)。
+/// 内部:按给定端点列表尝试,402 回退下一个(同时保留上游响应体);返回 Response 或分类失败(带响应体)。
 async fn try_endpoints(
     client: &reqwest::Client,
     eps: &[Endpoint],
@@ -544,6 +535,7 @@ async fn try_endpoints(
     body: &[u8],
 ) -> Result<reqwest::Response, DataPlaneFailure> {
     let mut last = FailureKind::Transient;
+    let mut last_body = String::new();
     for ep in eps {
         let inv = new_invocation_id();
         match client
@@ -556,12 +548,26 @@ async fn try_endpoints(
             Ok(r) if r.status().is_success() => return Ok(r),
             Ok(r) => {
                 let status = r.status().as_u16();
-                // #2 body capture(端点回退路径):429 是配额、直接换下个端点、无需读体;
-                // 其余终态(尤其 401/403)必须**读响应体**再分类,否则真凭据失效信号被丢弃、
-                // AuthInvalid(永久禁用)在生产回退路径同样不可达。读体做单行化 + 截断。
+                // 402(配额类)回退下一个端点前也先读取有界响应体:否则所有端点失败后落库
+                // 拿不到上游原始正文,无法排查"有余额却触发 402/Quota"的根因。
                 if classify(status) == FailureKind::Quota {
-                    last = strongest(last, FailureKind::Quota);
-                    continue; // 429 → 试下一个端点
+                    let raw = read_body_capped(r).await;
+                    tracing::warn!(
+                        event = "upstream_quota_error",
+                        endpoint = %ep.url,
+                        status = status,
+                        body = %raw.chars().take(400).collect::<String>(),
+                        "上游返回配额错误(402),保留响应体后尝试下一个端点"
+                    );
+                    let next = strongest(last, FailureKind::Quota);
+                    // 仅在信号升级或尚未记录响应体时保存,避免后续空正文覆盖已捕获的正文
+                    if signal_strength(FailureKind::Quota) > signal_strength(last)
+                        || (next == FailureKind::Quota && last_body.is_empty() && !raw.is_empty())
+                    {
+                        last_body = raw;
+                    }
+                    last = next;
+                    continue; // 402 → 试下一个端点
                 }
                 // #6:分类必须喂**完整原始体**,而非 extract_upstream_message 的有损摘要
                 //(摘要只挑一个字段,会丢掉活在 `__type` 里的机器稳定异常名,例如
@@ -602,7 +608,10 @@ async fn try_endpoints(
             }
         }
     }
-    Err(DataPlaneFailure::bare(last))
+    Err(DataPlaneFailure {
+        kind: last,
+        body: last_body,
+    })
 }
 
 /// 选出的账号 + 端点回退 + 反馈池。成功返回 Response;失败已 report 并返回 `(LoginError, FailureKind)`。
@@ -1093,6 +1102,38 @@ mod tests {
         assert!(
             matches!(&r, Err(f) if f.kind == FailureKind::Quota),
             "402 的配额信号不得被后续端点的传输错误降级,got {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_endpoints_preserves_402_response_body_across_fallback() {
+        // 402 回退其他端点最终仍失败时,必须保留上游原始响应体,供日志取证与 status_reason 判定。
+        let server = MockServer::start().await;
+        let err_json = r#"{"reason":"MONTHLY_REQUEST_COUNT","message":"Monthly quota exceeded"}"#;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(402).set_body_string(err_json))
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let eps = vec![
+            Endpoint {
+                url: format!("{}/a", server.uri()),
+                origin: "AI_EDITOR",
+                target: None,
+            },
+            Endpoint {
+                url: "http://127.0.0.1:1/unreachable".into(),
+                origin: "AI_EDITOR",
+                target: None,
+            },
+        ];
+        let err = try_endpoints(&client, &eps, &cred(), &imp(), b"body")
+            .await
+            .expect_err("全部端点失败应返回错误");
+        assert_eq!(err.kind, FailureKind::Quota);
+        assert_eq!(
+            err.body, err_json,
+            "402 上游响应正文不得在端点回退中被丢弃"
         );
     }
 
