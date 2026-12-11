@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 use crate::apikey::ApiKeyStore;
 use crate::config::Config;
 use crate::kiro::convert::{
-    ConvertError, StreamException, Truncation, exception_status, extract_exception,
+    ConvertError, MeteringUsage, StreamException, Truncation, exception_status, extract_exception,
     kiro_events_to_anthropic,
 };
 use crate::kiro::endpoint::Endpoint;
@@ -31,6 +31,7 @@ use crate::kiro::login::LoginError;
 use crate::kiro::pool::FailureKind;
 use crate::kiro::pool::{Pool, classify_with_body};
 use crate::kiro::provider::{self, Impersonation};
+use crate::protocol::anthropic::cache_estimator::CacheBreakdown;
 use crate::protocol::anthropic::stream;
 use crate::protocol::anthropic::types::{
     AnthropicModel, AnthropicModelList, CountTokensResponse, MessagesRequest, MessagesResponse,
@@ -1532,16 +1533,9 @@ pub async fn relay_core_outcome(
         .as_ref()
         .and_then(|m| m.cache_creation_input_tokens);
 
-    // 成功中转 → 记录一条用量(池锁已释放,异步/批量存储,不阻塞热路径)。
-    // token 数取自解码后的 usage:meteringEvent 带真实计量时即上游口径。上游只回报 credits、
-    // 不含 token,故实际总是走回退:output = 响应字符数/4,input 此前**恒为 0**。
-    // input 为 0 不是"没有输入",是解码器看不到请求;而这里请求就在手边,故补上估算——
-    // 否则 USD 少算了成本里通常更大的一半,按 USD 设的上限会系统性偏松。
-    let input_tokens = if out.usage.input_tokens == 0 {
+    let input_tokens = total_input(metering.as_ref(), || {
         estimate_request_input_tokens_weighted(&req)
-    } else {
-        out.usage.input_tokens
-    };
+    });
     let header_session = crate::server::auth::current_session_key();
     let cache_ctx = super::cache_estimator::CacheEstimateContext::prepare(
         credential_id,
@@ -1563,8 +1557,7 @@ pub async fn relay_core_outcome(
     out.usage.cache_creation_input_tokens = Some(bd.cache_creation_input_tokens);
     out.usage.cache_read_input_tokens = Some(bd.cache_read_input_tokens);
     out.usage.credits_used = credits.filter(|c| c.is_finite() && *c >= 0.0);
-    let final_cache_read = cache_read.or_else(|| (bd.cache_read_input_tokens > 0).then_some(bd.cache_read_input_tokens as i32));
-    let final_cache_creation = cache_creation.or_else(|| (bd.cache_creation_input_tokens > 0).then_some(bd.cache_creation_input_tokens as i32));
+    let (final_cache_read, final_cache_creation) = recorded_cache(bd, metering.as_ref());
     let estimated_cost = crate::stats::pricing::calculate_cost(
         &req.model,
         input_tokens as i32,
@@ -1590,6 +1583,35 @@ pub async fn relay_core_outcome(
         .await;
 
     Ok(CoreOutcome::Response(out))
+}
+
+// 上游只报缓存时，已计量的缓存是总输入的下限。明确返回 0 也属于真实计量。
+fn total_input(metering: Option<&MeteringUsage>, estimate: impl FnOnce() -> u32) -> u32 {
+    let Some(m) = metering else { return estimate() };
+    m.input_tokens.unwrap_or_else(|| {
+        let read = m.cache_read_input_tokens.unwrap_or_default() as u32;
+        let write = m.cache_creation_input_tokens.unwrap_or_default() as u32;
+        estimate().max(read + write)
+    })
+}
+
+fn recorded_cache(
+    bd: CacheBreakdown,
+    metering: Option<&MeteringUsage>,
+) -> (Option<i32>, Option<i32>) {
+    let count = |n: u32, reported: Option<i32>| {
+        (n > 0 || reported.is_some()).then_some(n.min(i32::MAX as u32) as i32)
+    };
+    (
+        count(
+            bd.cache_read_input_tokens,
+            metering.and_then(|m| m.cache_read_input_tokens),
+        ),
+        count(
+            bd.cache_creation_input_tokens,
+            metering.and_then(|m| m.cache_creation_input_tokens),
+        ),
+    )
 }
 
 /// 流式用量记账哨兵(#18):无论流如何结束(正常收尾 / 客户端断连 / 上游中途出错),
@@ -1622,9 +1644,7 @@ struct StreamUsageGuard {
     /// 等于把成本里通常更大的那一半整个抹掉,按 USD 设的上限因此系统性偏松。非流式那条路
     /// 早就补了估算,流式却一直没有,两条路的账对不上。
     estimated_input_tokens: u32,
-    /// 估算缓存读/写 token（上游不返时由 cache_estimator 估算填充）。
-    estimated_cache_read: Option<i32>,
-    estimated_cache_creation: Option<i32>,
+    final_cache: Option<CacheBreakdown>,
     /// 末次 meteringEvent 的真实计费(有则优先于字符估算)。
     metering: Option<crate::kiro::convert::MeteringUsage>,
     /// 已记账标记:避免正常收尾 + Drop 双写。
@@ -1681,14 +1701,8 @@ impl StreamUsageGuard {
             return;
         }
 
-        // token 数优先取 meteringEvent 的真实计量,逐项回退:input 无从估算 → 0;
-        // output → 累计字符数 ÷ 4。
-        let input_tokens = self
-            .metering
-            .as_ref()
-            .and_then(|m| m.input_tokens)
-            // 上游没给就用请求估算,而不是 0(见 `estimated_input_tokens`)。
-            .unwrap_or(self.estimated_input_tokens) as i32;
+        let input_tokens =
+            total_input(self.metering.as_ref(), || self.estimated_input_tokens) as i32;
         let output_tokens = self
             .metering
             .as_ref()
@@ -1696,16 +1710,17 @@ impl StreamUsageGuard {
             .map(|n| n as i32)
             .unwrap_or(self.estimated_output_tokens() as i32);
         let credits = self.metering.as_ref().map(|m| m.credits);
-        let cache_read = self
-            .metering
-            .as_ref()
-            .and_then(|m| m.cache_read_input_tokens)
-            .or(self.estimated_cache_read);
-        let cache_creation = self
-            .metering
-            .as_ref()
-            .and_then(|m| m.cache_creation_input_tokens)
-            .or(self.estimated_cache_creation);
+        let (cache_read, cache_creation) = match self.final_cache {
+            Some(bd) => recorded_cache(bd, self.metering.as_ref()),
+            None => (
+                self.metering
+                    .as_ref()
+                    .and_then(|m| m.cache_read_input_tokens),
+                self.metering
+                    .as_ref()
+                    .and_then(|m| m.cache_creation_input_tokens),
+            ),
+        };
         // estimated_cost 按定价表由两侧 token 换算(见 stats::pricing)。
         let estimated_cost =
             crate::stats::pricing::calculate_cost(&self.model, input_tokens, output_tokens);
@@ -1887,8 +1902,7 @@ pub async fn relay_stream_attributed(
             cjk_chars: 0,
             other_chars: 0,
             estimated_input_tokens: estimated_input,
-            estimated_cache_read: None,
-            estimated_cache_creation: None,
+            final_cache: None,
             metering: None,
             recorded: false,
             latency_ms: Some(latency_ms),
@@ -2166,11 +2180,7 @@ pub async fn relay_stream_attributed(
                 .as_ref()
                 .and_then(|m| m.output_tokens)
                 .unwrap_or(usage_guard.estimated_output_tokens() as u32);
-            let actual_total_input = usage_guard
-                .metering
-                .as_ref()
-                .and_then(|m| m.input_tokens)
-                .unwrap_or(estimated_input);
+            let actual_total_input = total_input(usage_guard.metering.as_ref(), || estimated_input);
             let credits = usage_guard
                 .metering
                 .as_ref()
@@ -2196,12 +2206,7 @@ pub async fn relay_stream_attributed(
             } else {
                 initial_cache_bd
             };
-            if final_bd.cache_read_input_tokens > 0 {
-                usage_guard.estimated_cache_read = Some(final_bd.cache_read_input_tokens as i32);
-            }
-            if final_bd.cache_creation_input_tokens > 0 {
-                usage_guard.estimated_cache_creation = Some(final_bd.cache_creation_input_tokens as i32);
-            }
+            usage_guard.final_cache = Some(final_bd);
             yield Ok(to_event(stream::message_delta_with_usage(
                 stop_reason,
                 final_bd.input_tokens,
@@ -2500,11 +2505,16 @@ const IMAGE_TOKEN_ESTIMATE: usize = 1_600;
 /// 字符→token 的粗略换算基数(英文经验粗估)。
 const CHARS_PER_TOKEN: usize = 4;
 
-/// 估算单条消息 `content` 的可计费字符数:文本块取其字符数;工具调用取其 input 的序列化长度;
-/// 工具结果取其 content 的序列化长度;图片单独按固定 token 计(见 [`IMAGE_TOKEN_ESTIMATE`]),
-/// 这里以等值字符数回抵进字符池,便于末尾统一除以 [`CHARS_PER_TOKEN`]。
-///
-/// 返回 `(chars, image_count)`:`chars` 计入字符池、`image_count` 每张按固定 token 另加。
+// 工具返回的图片走独立的图片通道，只有其余内容按文本计量。
+fn tool_result_with_images(content: &serde_json::Value) -> Option<(String, usize)> {
+    let images = content
+        .as_array()?
+        .iter()
+        .filter(|block| crate::kiro::convert::is_image_block(block))
+        .count();
+    (images > 0).then(|| (crate::kiro::convert::tool_result_text(content), images))
+}
+
 fn count_content_chars(content: &crate::protocol::anthropic::types::ContentIn) -> (usize, usize) {
     use crate::protocol::anthropic::types::{Block, ContentIn};
     match content {
@@ -2520,9 +2530,13 @@ fn count_content_chars(content: &crate::protocol::anthropic::types::ContentIn) -
                         chars += name.chars().count();
                         chars += serde_json::to_string(input).map(|s| s.len()).unwrap_or(0);
                     }
-                    // 工具结果:序列化后的 content 长度(字符串/数组/对象皆可)。
                     Block::ToolResult { content, .. } => {
-                        chars += serde_json::to_string(content).map(|s| s.len()).unwrap_or(0);
+                        if let Some((text, count)) = tool_result_with_images(content) {
+                            chars += text.chars().count();
+                            images += count;
+                        } else {
+                            chars += serde_json::to_string(content).map(|s| s.len()).unwrap_or(0);
+                        }
                     }
                     // 图片:按固定 token 估算,不按 base64 字符数(见 IMAGE_TOKEN_ESTIMATE)。
                     Block::Image { .. } => images += 1,
@@ -2535,19 +2549,7 @@ fn count_content_chars(content: &crate::protocol::anthropic::types::ContentIn) -
     }
 }
 
-/// `POST /v1/messages/count_tokens`:粗略估算输入 token 数。计入 `system`、每条消息的文本,
-/// **以及 `tools` 定义、`tool_use` 的 input、`tool_result` 的 content、图片**(#19):
-/// 文本/JSON 按字符数 ÷ 4;图片按每张固定 token 估算。下限 1。**非官方 tokenizer**,仅供参考;
-/// 纯函数:不选账号、不打网络。
-///
-/// 请求体以 `Result<Json<..>, JsonRejection>` 提取,与 `/v1/messages` 同法:解析失败时回标准
-/// Anthropic 错误体的 400,而不是 axum 默认的纯文本 422 —— 后者 SDK 用 `response.json()` 读
-/// 错误时只会抛解析异常,真正的失败原因被吞掉;且 422 也不在 Anthropic 的错误码契约里。
-/// 由请求估算输入 token(与 `/v1/messages/count_tokens` 同一口径)。
-///
-/// 上游 meteringEvent 只回报 credits、不含 token 计量,故记账时输入项此前**硬编码为 0**——
-/// 等于把成本里通常更大的那一半整个抹掉,USD 上限因此系统性偏松(长上下文尤甚)。
-/// 这里复用 count_tokens 的统计口径,不另起一套平行实现,免得两处估算各说各话。
+/// `/v1/messages/count_tokens` 沿用字符数换算，图片单独计量。
 pub fn estimate_request_input_tokens(req: &MessagesRequest) -> u32 {
     let mut chars = req
         .system
@@ -2589,46 +2591,44 @@ pub fn estimate_request_input_tokens_weighted(req: &MessagesRequest) -> u32 {
         .as_ref()
         .map(|s| estimate_tokens(&s.text()))
         .unwrap_or(0);
-    let mut images = 0usize;
     for m in &req.messages {
-        let (t, i) = weigh_content(&m.content);
-        tokens += t;
-        images += i;
+        tokens += weighted_content_tokens(&m.content);
     }
     if let Some(tools) = &req.tools {
-        for t in tools {
-            tokens += estimate_tokens(&t.name);
-            tokens += t.description.as_deref().map(estimate_tokens).unwrap_or(0);
-            tokens += serde_json::to_string(&t.input_schema)
-                .map(|s| estimate_tokens(&s))
-                .unwrap_or(0);
-        }
+        tokens += tools.iter().map(weighted_tool_tokens).sum::<usize>();
     }
-    (tokens + images * IMAGE_TOKEN_ESTIMATE).max(1) as u32
+    tokens.max(1) as u32
 }
 
-/// 同 `count_content_chars`,但返回**加权 token 数**而非字符数。
-fn weigh_content(content: &crate::protocol::anthropic::types::ContentIn) -> (usize, usize) {
+pub(super) fn weighted_tool_tokens(t: &super::types::ToolDef) -> usize {
+    use crate::kiro::convert::estimate_tokens;
+    estimate_tokens(&t.name)
+        + t.description.as_deref().map(estimate_tokens).unwrap_or(0)
+        + serde_json::to_string(&t.input_schema)
+            .map(|s| estimate_tokens(&s))
+            .unwrap_or(0)
+}
+
+pub(super) fn weighted_content_tokens(content: &super::types::ContentIn) -> usize {
     use crate::kiro::convert::estimate_tokens;
     use crate::protocol::anthropic::types::{Block, ContentIn};
     match content {
-        ContentIn::Text(s) => (estimate_tokens(s), 0),
-        ContentIn::Blocks(blocks) => {
-            let mut tokens = 0usize;
-            let mut images = 0usize;
-            for b in blocks {
-                match b {
-                    Block::Text { text } => tokens += estimate_tokens(text),
-                    Block::Image { .. } => images += 1,
-                    other => {
-                        tokens += serde_json::to_string(other)
-                            .map(|s| estimate_tokens(&s))
-                            .unwrap_or(0)
-                    }
+        ContentIn::Text(s) => estimate_tokens(s),
+        ContentIn::Blocks(blocks) => blocks
+            .iter()
+            .map(|block| match block {
+                Block::Text { text } => estimate_tokens(text),
+                Block::Image { .. } => IMAGE_TOKEN_ESTIMATE,
+                Block::ToolResult { content, .. }
+                    if let Some((text, images)) = tool_result_with_images(content) =>
+                {
+                    estimate_tokens(&text) + images * IMAGE_TOKEN_ESTIMATE
                 }
-            }
-            (tokens, images)
-        }
+                other => serde_json::to_string(other)
+                    .map(|s| estimate_tokens(&s))
+                    .unwrap_or(0),
+            })
+            .sum(),
     }
 }
 
@@ -2644,36 +2644,7 @@ pub async fn count_tokens(
             );
         }
     };
-    let mut chars = req
-        .system
-        .as_ref()
-        .map(|s| s.text().chars().count())
-        .unwrap_or(0);
-    let mut images = 0usize;
-
-    // 消息内容:文本 + 工具调用/结果的序列化长度 + 图片计数。
-    for m in &req.messages {
-        let (c, i) = count_content_chars(&m.content);
-        chars += c;
-        images += i;
-    }
-
-    // 工具定义:每个工具的 name + description + input_schema 序列化长度都算进输入预算。
-    if let Some(tools) = &req.tools {
-        for t in tools {
-            chars += t.name.chars().count();
-            chars += t
-                .description
-                .as_deref()
-                .map(|d| d.chars().count())
-                .unwrap_or(0);
-            chars += serde_json::to_string(&t.input_schema)
-                .map(|s| s.len())
-                .unwrap_or(0);
-        }
-    }
-
-    let input_tokens = (chars / CHARS_PER_TOKEN + images * IMAGE_TOKEN_ESTIMATE).max(1) as u32;
+    let input_tokens = estimate_request_input_tokens(&req);
     (StatusCode::OK, Json(CountTokensResponse { input_tokens })).into_response()
 }
 
@@ -4126,6 +4097,69 @@ mod tests {
 
     // ==================== 请求体宽容度与错误体形状 ====================
 
+    #[tokio::test]
+    async fn metered_cache_breakdown_matches_the_response_and_usage_log() {
+        for stream in [false, true] {
+            for (meter, expected) in [
+                (r#"{"usage":1.25,"inputTokens":0}"#, (0, 0, 0)),
+                (
+                    r#"{"usage":1.25,"cacheReadInputTokens":3000}"#,
+                    (0, 3000, 0),
+                ),
+                (
+                    r#"{"usage":1.25,"inputTokens":3000,"cacheReadInputTokens":2500,"cacheCreationInputTokens":900}"#,
+                    (0, 2500, 500),
+                ),
+            ] {
+                let server = MockServer::start().await;
+                let mut body = event_frame("assistantResponseEvent", br#"{"content":"ok"}"#);
+                body.extend(event_frame("meteringEvent", meter.as_bytes()));
+                Mock::given(method("POST"))
+                    .and(path("/generateAssistantResponse"))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                    .mount(&server)
+                    .await;
+                let mut st = state(&server.uri(), vec![cred_id("1")]);
+                st.stats = StatsManager::load_from_dir(&crate::test_tmp::dir("metered_cache"));
+                let usage = st.stats.usage.clone();
+                let req = if stream {
+                    r#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}],"stream":true}"#
+                } else {
+                    r#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}"#
+                };
+                let (status, bytes) = post_messages(messages_router(st), req).await;
+                assert_eq!(status, StatusCode::OK);
+                let text = String::from_utf8(bytes).unwrap();
+                let response: serde_json::Value = if stream {
+                    text.lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                        .map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap())
+                        .find(|event| event["type"] == "message_delta")
+                        .unwrap()
+                } else {
+                    serde_json::from_str(&text).unwrap()
+                };
+                let (input, read, write) = expected;
+                let result = &response["usage"];
+                assert_eq!(result["input_tokens"], input);
+                assert_eq!(result["cache_read_input_tokens"], read);
+                assert_eq!(result["cache_creation_input_tokens"], write);
+                assert_eq!(result["credits_used"], 1.25);
+                tokio::task::yield_now().await;
+                let records = usage.records_for_credential(1, 1, 10).await;
+                assert_eq!(records.total, 1);
+                let record = &records.items[0];
+                assert_eq!(record.input_tokens, input + read + write);
+                assert_eq!(record.cache_read_input_tokens.unwrap_or_default(), read);
+                assert_eq!(
+                    record.cache_creation_input_tokens.unwrap_or_default(),
+                    write
+                );
+                assert_eq!(record.credits_used, Some(1.25));
+            }
+        }
+    }
+
     /// 带 thinking / document 块的请求不应整体失败(旧行为:422 纯文本),
     /// 未知块被跳过、其余内容照常转发。
     #[tokio::test]
@@ -4447,6 +4481,40 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         v["input_tokens"].as_u64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn nested_tool_images_count_once_without_charging_for_base64() {
+        let request = |data: &str| {
+            serde_json::json!({
+                "model":"claude-opus-5-5",
+                "messages":[{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"t","content":[
+                        {"type":"text","text":"tool output".repeat(200)},
+                        {"type":"image","source":{"type":"base64","media_type":"image/png","data":data}},
+                        {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}}
+                    ]}
+                ]}]
+            })
+        };
+        let small = request("AAAA");
+        let large = request(&"A".repeat(1_312_000));
+        let text_only = serde_json::json!({
+            "model":"claude-opus-5-5",
+            "messages":[{"role":"user","content":"tool output".repeat(200)}]
+        });
+        let weighted =
+            |v| estimate_request_input_tokens_weighted(&serde_json::from_value(v).unwrap());
+        let images = 2 * IMAGE_TOKEN_ESTIMATE;
+        assert_eq!(
+            count_for(&large.to_string()).await,
+            count_for(&small.to_string()).await
+        );
+        assert_eq!(
+            count_for(&large.to_string()).await,
+            count_for(&text_only.to_string()).await + images as u64
+        );
+        assert_eq!(weighted(large), weighted(text_only) + images as u32);
     }
 
     /// 带 tools 定义的请求估算应显著大于同样文本但无 tools 的请求(工具 schema 计入)。

@@ -435,6 +435,10 @@ resp = client.chat.completions.create(
 | GET | `/claude/v1/models` | 模型列表（Anthropic 形状，固定短清单，不按账号订阅档位过滤；避开与 OpenAI `/v1/models` 冲突） |
 | POST | `/claude/v1/messages` · `.../count_tokens` | 显式前缀变体 |
 
+直接发送的图片和 `tool_result` 内的 `image`、`image_url` 都按每张 1,600 token 估算，图片旁的文字单独计数。图片内容参与缓存匹配，Base64 长度不影响输入量。`count_tokens` 沿用原有字符换算，实际请求缺少上游计量时按字符类型加权，两者可能略有差异。
+
+`usage.input_tokens` 是未缓存输入。加上 `cache_read_input_tokens` 和 `cache_creation_input_tokens` 才是用量记录里的总输入。上游明确返回的缓存用量优先，包括零。缺少缓存计量时，服务按账号、模型和会话匹配最近五分钟内的相同前缀。切换账号或缓存过期后，前缀可能重新计入写入。流式请求以 `message_delta` 的最终用量为准。`credits_used` 保留上游积分，不用于推断缓存读写。
+
 ### Gemini 原生（`/v1beta` 或 `/gemini/v1beta`）
 
 | 方法 | 端点 | 功能 |

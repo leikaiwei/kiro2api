@@ -1,14 +1,15 @@
 //! Kiro 上游不返回 Anthropic 风格的 Prompt Caching token 拆分字段。
 //! 本模块按「凭据账号 + 会话 + 5 分钟 TTL」跟踪每轮请求的内容前缀指纹，
 //! 将总输入 token 严格守恒地拆分为 `(input_tokens, cache_creation_input_tokens, cache_read_input_tokens)`，
-//! 并结合上游真实返回的 `credits_used` 做冷启动纠偏。
+//! 上游明确返回缓存用量时优先使用，积分无法区分缓存、普通输入及输出。
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 
-use super::types::{ContentIn, MessagesRequest};
+use super::handler::{weighted_content_tokens, weighted_tool_tokens};
+use super::types::MessagesRequest;
 
 /// Anthropic Prompt Caching 的最小可缓存前缀门槛（token）。
 pub const MIN_CACHEABLE_TOKENS: u32 = 1024;
@@ -45,6 +46,7 @@ struct Segment {
 #[derive(Debug, Clone)]
 struct CacheEntry {
     segments: Vec<Segment>,
+    cached_tokens: u32,
     updated_at: u64,
 }
 
@@ -79,18 +81,17 @@ impl CacheTracker {
         credential_id: u32,
         session_key: &str,
         segments: &[Segment],
-        boundary_end: usize,
         total_input: u32,
         now_unix: u64,
     ) -> CacheBreakdown {
-        if total_input == 0 || boundary_end == 0 {
+        if total_input == 0 || segments.is_empty() {
             return CacheBreakdown {
                 input_tokens: total_input,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
             };
         }
-        let boundary_tokens: u32 = segments[..boundary_end]
+        let boundary_tokens: u32 = segments
             .iter()
             .fold(0u32, |acc, s| acc.saturating_add(s.tokens));
         if boundary_tokens < MIN_CACHEABLE_TOKENS {
@@ -107,19 +108,22 @@ impl CacheTracker {
             .filter(|e| now_unix.saturating_sub(e.updated_at) <= CACHE_TTL_SECS)
             .map(|entry| {
                 let mut matched = 0u32;
-                for (cur, prev) in segments[..boundary_end].iter().zip(entry.segments.iter()) {
+                for (cur, prev) in segments.iter().zip(entry.segments.iter()) {
                     if cur.hash == prev.hash {
                         matched = matched.saturating_add(cur.tokens);
                     } else {
                         break;
                     }
                 }
-                matched
+                matched.min(entry.cached_tokens)
             })
             .unwrap_or(0);
 
         let (cache_read, cache_creation) = if matched_tokens >= MIN_CACHEABLE_TOKENS {
-            (matched_tokens, boundary_tokens.saturating_sub(matched_tokens))
+            (
+                matched_tokens,
+                boundary_tokens.saturating_sub(matched_tokens),
+            )
         } else {
             (0, boundary_tokens)
         };
@@ -132,74 +136,45 @@ impl CacheTracker {
         credential_id: u32,
         session_key: String,
         segments: Vec<Segment>,
+        cached_tokens: u32,
         now_unix: u64,
     ) {
         if segments.is_empty() {
             return;
         }
+        let key = (credential_id, session_key);
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.updated_at > now_unix)
+        {
+            return;
+        }
+        if cached_tokens < MIN_CACHEABLE_TOKENS {
+            self.entries.remove(&key);
+            return;
+        }
         self.prune(now_unix);
         self.entries.insert(
-            (credential_id, session_key),
+            key,
             CacheEntry {
                 segments,
+                cached_tokens,
                 updated_at: now_unix,
             },
         );
     }
 }
 
-/// 保证三项之和严格等于 `total_input`，且当 `total_input > 0` 时至少保留 `input_tokens >= 1`。
-fn normalize_breakdown(total_input: u32, mut cache_creation: u32, mut cache_read: u32) -> CacheBreakdown {
-    if total_input == 0 {
-        return CacheBreakdown::default();
-    }
-    let cached_sum = cache_creation.saturating_add(cache_read);
-    let max_cached = total_input.saturating_sub(1);
-    if cached_sum > max_cached {
-        let mut excess = cached_sum - max_cached;
-        let cut_creation = cache_creation.min(excess);
-        cache_creation -= cut_creation;
-        excess -= cut_creation;
-        let cut_read = cache_read.min(excess);
-        cache_read -= cut_read;
-    }
-    let input_tokens = total_input
-        .saturating_sub(cache_creation)
-        .saturating_sub(cache_read);
+// 真实读写可能覆盖全部输入，不额外增加普通输入或扩大总量。
+fn normalize_breakdown(total_input: u32, cache_creation: u32, cache_read: u32) -> CacheBreakdown {
+    let cache_read_input_tokens = cache_read.min(total_input);
+    let cache_creation_input_tokens = cache_creation.min(total_input - cache_read_input_tokens);
     CacheBreakdown {
-        input_tokens,
-        cache_creation_input_tokens: cache_creation,
-        cache_read_input_tokens: cache_read,
+        input_tokens: total_input - cache_read_input_tokens - cache_creation_input_tokens,
+        cache_creation_input_tokens,
+        cache_read_input_tokens,
     }
-}
-
-/// 根据模型名给出“输入未命中缓存时每 1000 input token 的保守冷启动积分下限”。
-/// 参考线上真实观测：Sonnet 5.5 命中缓存 ~0.003-0.006 cr/1k in，冷启动 ~0.013+ cr/1k in；
-/// Opus 5.5 命中缓存 ~0.007-0.022 cr/1k in，冷启动明显偏高。仅用于明显冷启动时的防呆纠偏。
-fn cold_start_credits_per_1k_input(model: &str) -> f64 {
-    let m = model.to_ascii_lowercase();
-    if m.contains("haiku") {
-        0.008
-    } else if m.contains("opus") {
-        0.040
-    } else {
-        0.012
-    }
-}
-
-/// 估算输出 token 占用的积分份额，避免短输入长输出被误判为输入未命中缓存。
-fn estimated_output_credits(model: &str, output_tokens: u32) -> f64 {
-    let per_1k = {
-        let m = model.to_ascii_lowercase();
-        if m.contains("haiku") {
-            0.030
-        } else if m.contains("opus") {
-            0.250
-        } else {
-            0.120
-        }
-    };
-    (output_tokens as f64 / 1000.0) * per_1k
 }
 
 /// 单次请求的缓存估算上下文（贯穿流式 `message_start` 到 `message_delta` 收尾）。
@@ -207,9 +182,7 @@ fn estimated_output_credits(model: &str, output_tokens: u32) -> f64 {
 pub struct CacheEstimateContext {
     credential_id: u32,
     session_key: String,
-    model: String,
     segments: Vec<Segment>,
-    boundary_end: usize,
     total_input: u32,
     initial: CacheBreakdown,
 }
@@ -227,7 +200,7 @@ fn hash_bytes(tag: u8, bytes: &[u8]) -> u64 {
 }
 
 /// 把请求拆分为有序内容段并按 `total_input` 等比归一化各段 token 数。
-fn build_segments(req: &MessagesRequest, total_input: u32) -> (Vec<Segment>, usize) {
+fn build_segments(req: &MessagesRequest, total_input: u32) -> Vec<Segment> {
     use crate::kiro::convert::estimate_tokens;
 
     let mut raw: Vec<(u64, usize)> = Vec::new();
@@ -237,7 +210,7 @@ fn build_segments(req: &MessagesRequest, total_input: u32) -> (Vec<Segment>, usi
     if let Some(tools) = &req.tools {
         for t in tools {
             let s = serde_json::to_string(t).unwrap_or_default();
-            let tok = estimate_tokens(&s).max(1);
+            let tok = weighted_tool_tokens(t);
             raw.push((hash_bytes(1, s.as_bytes()), tok));
             prefix_count += 1;
         }
@@ -256,41 +229,36 @@ fn build_segments(req: &MessagesRequest, total_input: u32) -> (Vec<Segment>, usi
     // 3) messages 对话历史段（最后一条之前的历史也纳入缓存前缀区）
     let msg_len = req.messages.len();
     for (idx, m) in req.messages.iter().enumerate() {
-        let serialized = serde_json::to_string(m).unwrap_or_default();
-        let tok = match &m.content {
-            ContentIn::Text(s) => estimate_tokens(s),
-            ContentIn::Blocks(_) => estimate_tokens(&serialized),
-        }
-        .max(1);
-        raw.push((hash_bytes(3, serialized.as_bytes()), tok));
+        // 指纹保留图片内容，计量与整轮输入共用同一权重。
+        let serialized = serde_json::to_vec(m).unwrap_or_default();
+        raw.push((
+            hash_bytes(3, &serialized),
+            weighted_content_tokens(&m.content),
+        ));
         if idx + 1 < msg_len {
             prefix_count += 1;
         }
     }
 
     if raw.is_empty() || total_input == 0 {
-        return (Vec::new(), 0);
+        return Vec::new();
     }
 
-    // 按比例缩放到 total_input，消除舍入误差保证 sum == total_input
-    let raw_sum: usize = raw.iter().map(|(_, t)| *t).sum::<usize>().max(1);
-    let mut segments: Vec<Segment> = Vec::with_capacity(raw.len());
-    let mut assigned = 0u32;
-    for (i, (h, rtok)) in raw.iter().enumerate() {
-        let scaled = if i + 1 == raw.len() {
-            total_input.saturating_sub(assigned)
-        } else {
-            let v = ((*rtok as u64) * (total_input as u64) / (raw_sum as u64)) as u32;
-            v.min(total_input.saturating_sub(assigned))
-        };
-        assigned = assigned.saturating_add(scaled);
+    // 按累计边界取整，避免长对话把每段的舍入误差都累加到最后一条。
+    let raw_sum = raw.iter().map(|(_, t)| *t).sum::<usize>().max(1) as u64;
+    let mut cumulative = 0u64;
+    let mut assigned = 0;
+    let mut segments = Vec::with_capacity(prefix_count);
+    for (hash, weight) in raw.into_iter().take(prefix_count) {
+        cumulative += weight as u64;
+        let end = (cumulative * u64::from(total_input) / raw_sum) as u32;
         segments.push(Segment {
-            hash: *h,
-            tokens: scaled,
+            hash,
+            tokens: end - assigned,
         });
+        assigned = end;
     }
-
-    (segments, prefix_count)
+    segments
 }
 
 /// 解析请求级会话标识：优先 `x-kiro-session`，其次 `metadata.user_id`，最后用首段指纹兜底。
@@ -324,12 +292,11 @@ impl CacheEstimateContext {
         total_input: u32,
         now_unix: u64,
     ) -> Self {
-        let mut tracker = global_tracker().lock().unwrap_or_else(|e| e.into_inner());
-        tracker.prune(now_unix);
-        Self::prepare_with_tracker(&tracker, credential_id, req, header_session, total_input, now_unix)
+        let ctx = Self::from_request(credential_id, req, header_session, total_input);
+        let tracker = global_tracker().lock().unwrap_or_else(|e| e.into_inner());
+        ctx.preview(&tracker, now_unix)
     }
 
-    /// 使用指定跟踪器做初始估算（便于单元测试完全隔离）。
     pub fn prepare_with_tracker(
         tracker: &CacheTracker,
         credential_id: u32,
@@ -338,25 +305,38 @@ impl CacheEstimateContext {
         total_input: u32,
         now_unix: u64,
     ) -> Self {
-        let (segments, boundary_end) = build_segments(req, total_input);
-        let session_key = resolve_session_key(req, header_session, &segments);
-        let initial = tracker.preview(
-            credential_id,
-            &session_key,
-            &segments,
-            boundary_end,
-            total_input,
-            now_unix,
-        );
+        Self::from_request(credential_id, req, header_session, total_input)
+            .preview(tracker, now_unix)
+    }
+
+    fn from_request(
+        credential_id: u32,
+        req: &MessagesRequest,
+        header_session: Option<&str>,
+        total_input: u32,
+    ) -> Self {
+        let segments = build_segments(req, total_input);
+        let session = resolve_session_key(req, header_session, &segments);
+        let model =
+            crate::kiro::convert::map_model(&req.model).unwrap_or_else(|| req.model.clone());
         Self {
             credential_id,
-            session_key,
-            model: req.model.clone(),
+            session_key: format!("{model}:{session}"),
             segments,
-            boundary_end,
             total_input,
-            initial,
+            initial: CacheBreakdown::default(),
         }
+    }
+
+    fn preview(mut self, tracker: &CacheTracker, now_unix: u64) -> Self {
+        self.initial = tracker.preview(
+            self.credential_id,
+            &self.session_key,
+            &self.segments,
+            self.total_input,
+            now_unix,
+        );
+        self
     }
 
     /// 初始拆分结果（流式 `message_start` 阶段发送）。
@@ -364,7 +344,7 @@ impl CacheEstimateContext {
         self.initial
     }
 
-    /// 请求成功完成时定稿：写入跟踪器，并结合上游真实 metering/credits 做最终修正。
+    /// 成功完成后按上游实际计量定稿，再记录本次缓存前缀。
     pub fn finalize(
         self,
         actual_total_input: u32,
@@ -392,67 +372,39 @@ impl CacheEstimateContext {
         self,
         tracker: &mut CacheTracker,
         actual_total_input: u32,
-        output_tokens: u32,
+        _output_tokens: u32,
         upstream_cache_read: Option<i32>,
         upstream_cache_creation: Option<i32>,
-        credits_used: Option<f64>,
+        _credits_used: Option<f64>,
         now_unix: u64,
     ) -> CacheBreakdown {
-        // 先记录本轮缓存区段，供后续轮次命中
-        if self.boundary_end > 0 && self.total_input >= MIN_CACHEABLE_TOKENS {
+        let read = upstream_cache_read.and_then(|v| u32::try_from(v).ok());
+        let write = upstream_cache_creation.and_then(|v| u32::try_from(v).ok());
+        let bd = if read.is_some() || write.is_some() {
+            normalize_breakdown(actual_total_input, write.unwrap_or(0), read.unwrap_or(0))
+        } else if actual_total_input == self.total_input {
+            self.initial
+        } else {
+            let scale = |tokens: u32| {
+                (u64::from(tokens) * u64::from(actual_total_input)
+                    / u64::from(self.total_input.max(1))) as u32
+            };
+            normalize_breakdown(
+                actual_total_input,
+                scale(self.initial.cache_creation_input_tokens),
+                scale(self.initial.cache_read_input_tokens),
+            )
+        };
+
+        if read.is_some() || write.is_some() || bd.total_input() > bd.input_tokens {
             tracker.commit(
                 self.credential_id,
-                self.session_key.clone(),
-                self.segments[..self.boundary_end].to_vec(),
+                self.session_key,
+                self.segments,
+                bd.cache_read_input_tokens + bd.cache_creation_input_tokens,
                 now_unix,
             );
         }
-
-        // 若上游自己返回了精确缓存字段，优先采纳上游口径
-        let up_read = upstream_cache_read.and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-        let up_create = upstream_cache_creation.and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-        if up_read > 0 || up_create > 0 {
-            return normalize_breakdown(actual_total_input.max(up_read + up_create), up_create, up_read);
-        }
-
-        // 若实际总输入与初始估算不同，按比例缩放初始缓存拆分保持守恒
-        let mut bd = if actual_total_input == self.total_input {
-            self.initial
-        } else if self.total_input == 0 {
-            CacheBreakdown {
-                input_tokens: actual_total_input,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-            }
-        } else {
-            let ratio_read = ((self.initial.cache_read_input_tokens as u64)
-                * (actual_total_input as u64)
-                / (self.total_input as u64)) as u32;
-            let ratio_create = ((self.initial.cache_creation_input_tokens as u64)
-                * (actual_total_input as u64)
-                / (self.total_input as u64)) as u32;
-            normalize_breakdown(actual_total_input, ratio_create, ratio_read)
-        };
-
-        // 结合上游真实 credits_used 做冷启动纠偏：
-        // 若预判为大段缓存读（>= 8192），但扣除输出估算后的单位输入积分仍高于冷启动门槛，
-        // 说明上游实际未命中缓存（如缓存淘汰），将缓存读修正为缓存写。
-        if bd.cache_read_input_tokens >= 8192
-            && let Some(credits) = credits_used
-            && credits.is_finite()
-            && credits > 0.0
-        {
-            let input_credits = (credits - estimated_output_credits(&self.model, output_tokens)).max(0.0);
-            let cr_per_1k = input_credits / (actual_total_input.max(1) as f64 / 1000.0);
-            if cr_per_1k >= cold_start_credits_per_1k_input(&self.model) {
-                bd = normalize_breakdown(
-                    actual_total_input,
-                    bd.cache_creation_input_tokens.saturating_add(bd.cache_read_input_tokens),
-                    0,
-                );
-            }
-        }
-
         bd
     }
 }
@@ -460,7 +412,7 @@ impl CacheEstimateContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::anthropic::types::{InMsg, RequestMetadata, SystemPrompt};
+    use crate::protocol::anthropic::types::{ContentIn, InMsg, RequestMetadata, SystemPrompt};
 
     fn make_req(sys: &str, msgs: Vec<(&str, &str)>, uid: Option<&str>) -> MessagesRequest {
         MessagesRequest {
@@ -482,6 +434,124 @@ mod tests {
             }),
             thinking: None,
         }
+    }
+
+    #[test]
+    fn tool_images_keep_their_weight_and_content_identity_across_turns() {
+        use crate::protocol::anthropic::handler::estimate_request_input_tokens_weighted as estimate;
+        let mut tracker = CacheTracker::default();
+        let request = |data: &str| -> MessagesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "claude-opus-5-5",
+                "system": "stable ".repeat(1200),
+                "messages": [
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[
+                        {"type":"image","source":{"type":"base64","media_type":"image/png","data":data}},
+                        {"type":"text","text":"caption"}
+                    ]}]},
+                    {"role":"assistant","content":"done"},
+                    {"role":"user","content":"next".repeat(40)}
+                ]
+            })).unwrap()
+        };
+        let original = request(&"A".repeat(1_312_000));
+        let changed = request(&"B".repeat(1_312_000));
+        let total = estimate(&original);
+        let prepare = |tracker: &CacheTracker, req: &MessagesRequest, now| {
+            CacheEstimateContext::prepare_with_tracker(tracker, 1, req, Some("img"), total, now)
+        };
+        let first = prepare(&tracker, &original, 1000).finalize_with_tracker(
+            &mut tracker,
+            total,
+            100,
+            None,
+            None,
+            None,
+            1000,
+        );
+        assert_eq!(first.input_tokens, 40);
+        let same = prepare(&tracker, &original, 1001).initial_breakdown();
+        assert_eq!(
+            same.cache_read_input_tokens,
+            first.cache_creation_input_tokens
+        );
+        assert_eq!(same.cache_creation_input_tokens, 0);
+        let different = prepare(&tracker, &changed, 1002).initial_breakdown();
+        let system =
+            crate::kiro::convert::estimate_tokens(&original.system.as_ref().unwrap().text()) as u32;
+        assert_eq!(different.cache_read_input_tokens, system);
+        assert_eq!(different.cache_creation_input_tokens, total - system - 40);
+        assert_eq!(different.total_input(), total);
+    }
+
+    #[test]
+    fn a_model_change_does_not_reuse_another_models_prefix() {
+        let mut tracker = CacheTracker::default();
+        let mut req = make_req(&"stable".repeat(2000), vec![("user", "q")], Some("models"));
+        CacheEstimateContext::prepare_with_tracker(&tracker, 1, &req, None, 3001, 1000)
+            .finalize_with_tracker(&mut tracker, 3001, 2, None, None, None, 1000);
+        req.model = "claude-opus-5-5".into();
+        let other = CacheEstimateContext::prepare_with_tracker(&tracker, 1, &req, None, 3001, 1001);
+        assert_eq!(other.initial_breakdown().cache_read_input_tokens, 0);
+    }
+
+    #[test]
+    fn authoritative_cache_counts_include_zero_and_never_expand_the_total() {
+        let req = make_req(&"stable".repeat(2000), vec![("user", "q")], Some("metered"));
+        let mut tracker = CacheTracker::default();
+        for (read, write, expected) in [
+            (0, 0, (3000, 0, 0)),
+            (3000, 0, (0, 3000, 0)),
+            (2500, 900, (0, 2500, 500)),
+        ] {
+            let ctx =
+                CacheEstimateContext::prepare_with_tracker(&tracker, 1, &req, None, 3001, 1000);
+            let bd = ctx.finalize_with_tracker(
+                &mut tracker,
+                3000,
+                1,
+                Some(read),
+                Some(write),
+                None,
+                1000,
+            );
+            assert_eq!(
+                (
+                    bd.input_tokens,
+                    bd.cache_read_input_tokens,
+                    bd.cache_creation_input_tokens
+                ),
+                expected
+            );
+            assert_eq!(bd.total_input(), 3000);
+        }
+    }
+
+    #[test]
+    fn subsequent_reads_never_exceed_the_last_confirmed_cache_size() {
+        let req = make_req(&"stable".repeat(2000), vec![("user", "q")], Some("size"));
+        let mut tracker = CacheTracker::default();
+        let prepare = |tracker: &CacheTracker, now| {
+            CacheEstimateContext::prepare_with_tracker(tracker, 1, &req, None, 3001, now)
+        };
+        prepare(&tracker, 1000).finalize_with_tracker(
+            &mut tracker,
+            3001,
+            2,
+            Some(0),
+            Some(1500),
+            None,
+            1000,
+        );
+        let next = prepare(&tracker, 1010);
+        assert_eq!(next.initial_breakdown().cache_read_input_tokens, 1500);
+        next.finalize_with_tracker(&mut tracker, 3001, 2, Some(0), Some(0), None, 1010);
+        assert_eq!(
+            prepare(&tracker, 1020)
+                .initial_breakdown()
+                .cache_read_input_tokens,
+            0
+        );
     }
 
     #[test]
@@ -523,8 +593,14 @@ mod tests {
         let ctx2 = CacheEstimateContext::prepare_with_tracker(&tracker, 1, &req2, None, 5500, 1060);
         let bd2 = ctx2.finalize_with_tracker(&mut tracker, 5500, 80, None, None, Some(0.02), 1060);
         assert_eq!(bd2.total_input(), 5500);
-        assert!(bd2.cache_read_input_tokens >= 3000, "应命中首轮 system 缓存: {bd2:?}");
-        assert!(bd2.cache_creation_input_tokens > 0, "新增历史应计为缓存写: {bd2:?}");
+        assert!(
+            bd2.cache_read_input_tokens >= 3000,
+            "应命中首轮 system 缓存: {bd2:?}"
+        );
+        assert!(
+            bd2.cache_creation_input_tokens > 0,
+            "新增历史应计为缓存写: {bd2:?}"
+        );
         assert!(bd2.input_tokens >= 1);
     }
 
@@ -537,32 +613,43 @@ mod tests {
         ctx1.finalize_with_tracker(&mut tracker, 4000, 50, None, None, Some(0.05), 1000);
 
         // 切到账号 2 → 必须 miss
-        let req2 = make_req(&big_sys, vec![("user", "q1"), ("assistant", "a1"), ("user", "q2")], Some("sess-b"));
-        let ctx_other = CacheEstimateContext::prepare_with_tracker(&tracker, 2, &req2, None, 4500, 1020);
+        let req2 = make_req(
+            &big_sys,
+            vec![("user", "q1"), ("assistant", "a1"), ("user", "q2")],
+            Some("sess-b"),
+        );
+        let ctx_other =
+            CacheEstimateContext::prepare_with_tracker(&tracker, 2, &req2, None, 4500, 1020);
         assert_eq!(ctx_other.initial_breakdown().cache_read_input_tokens, 0);
         assert!(ctx_other.initial_breakdown().cache_creation_input_tokens >= 3000);
 
         // 同账号 1 但超过 5 分钟 TTL → 必须 miss
-        let ctx_expired = CacheEstimateContext::prepare_with_tracker(&tracker, 1, &req2, None, 4500, 1400);
+        let ctx_expired =
+            CacheEstimateContext::prepare_with_tracker(&tracker, 1, &req2, None, 4500, 1400);
         assert_eq!(ctx_expired.initial_breakdown().cache_read_input_tokens, 0);
         assert!(ctx_expired.initial_breakdown().cache_creation_input_tokens >= 3000);
     }
 
     #[test]
-    fn high_cold_start_credits_demotes_cache_read_to_cache_creation() {
+    fn credits_alone_do_not_turn_a_matching_prefix_into_a_write() {
         let mut tracker = CacheTracker::default();
         let big_sys = "system prompt ".repeat(2000);
         let req1 = make_req(&big_sys, vec![("user", "q1")], Some("sess-c"));
-        let ctx1 = CacheEstimateContext::prepare_with_tracker(&tracker, 1, &req1, None, 20000, 1000);
+        let ctx1 =
+            CacheEstimateContext::prepare_with_tracker(&tracker, 1, &req1, None, 20000, 1000);
         ctx1.finalize_with_tracker(&mut tracker, 20000, 50, None, None, Some(0.30), 1000);
 
-        // 第 2 轮前缀看似命中，但上游收了极高冷启动积分（0.50 cr / 20k in = 0.025 cr/1k >= 0.012）
-        let req2 = make_req(&big_sys, vec![("user", "q1"), ("assistant", "a1"), ("user", "q2")], Some("sess-c"));
-        let ctx2 = CacheEstimateContext::prepare_with_tracker(&tracker, 1, &req2, None, 21000, 1030);
+        let req2 = make_req(
+            &big_sys,
+            vec![("user", "q1"), ("assistant", "a1"), ("user", "q2")],
+            Some("sess-c"),
+        );
+        let ctx2 =
+            CacheEstimateContext::prepare_with_tracker(&tracker, 1, &req2, None, 21000, 1030);
         assert!(ctx2.initial_breakdown().cache_read_input_tokens >= 15000);
+        let preview = ctx2.initial_breakdown();
         let bd2 = ctx2.finalize_with_tracker(&mut tracker, 21000, 50, None, None, Some(0.50), 1030);
-        assert_eq!(bd2.cache_read_input_tokens, 0, "高冷启动积分应将缓存读纠偏为缓存写");
-        assert!(bd2.cache_creation_input_tokens >= 15000);
+        assert_eq!(bd2, preview);
         assert_eq!(bd2.total_input(), 21000);
     }
 }

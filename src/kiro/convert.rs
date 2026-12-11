@@ -515,7 +515,7 @@ fn map_tools(
 /// 图片另走 [`message_images`] 提到消息级 `images`(Kiro 的 `toolResults.content`
 /// 只收文本,塞不进图片,更不能把 base64 当正文喂给模型);其余无法识别的块按
 /// 紧凑 JSON 原样带上,不静默丢。
-fn tool_result_text(content: &serde_json::Value) -> String {
+pub(crate) fn tool_result_text(content: &serde_json::Value) -> String {
     if let Some(s) = content.as_str() {
         return s.to_string();
     }
@@ -540,7 +540,7 @@ fn tool_result_text(content: &serde_json::Value) -> String {
 }
 
 /// 内容块是否为图片块(Anthropic 的 `image`,或 OpenAI 形状的 `image_url`)。
-fn is_image_block(v: &serde_json::Value) -> bool {
+pub(crate) fn is_image_block(v: &serde_json::Value) -> bool {
     matches!(
         v.get("type").and_then(|t| t.as_str()),
         Some("image" | "image_url")
@@ -1358,16 +1358,14 @@ pub fn metering_frame(frame: &Message) -> Option<MeteringUsage> {
     let input_tokens = u32_field(&v, "input_tokens", "inputTokens");
     let output_tokens = u32_field(&v, "output_tokens", "outputTokens");
     // 缓存 token 字段:snake_case 优先,回退 camelCase。
-    let read = v
-        .get("cache_read_input_tokens")
-        .or_else(|| v.get("cacheReadInputTokens"))
-        .and_then(|c| c.as_i64())
-        .map(|n| n as i32);
-    let creation = v
-        .get("cache_creation_input_tokens")
-        .or_else(|| v.get("cacheCreationInputTokens"))
-        .and_then(|c| c.as_i64())
-        .map(|n| n as i32);
+    let read = u32_field(&v, "cache_read_input_tokens", "cacheReadInputTokens")
+        .and_then(|n| i32::try_from(n).ok());
+    let creation = u32_field(
+        &v,
+        "cache_creation_input_tokens",
+        "cacheCreationInputTokens",
+    )
+    .and_then(|n| i32::try_from(n).ok());
     Some(MeteringUsage {
         credits,
         input_tokens,
