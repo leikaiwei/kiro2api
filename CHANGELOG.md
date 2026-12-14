@@ -10,6 +10,18 @@
 - 修复 Claude Sonnet 5.5 请求被映射到 Sonnet 5 的问题。`claude-sonnet-5-5` 和 `claude-sonnet-5.5` 均使用 `claude-sonnet-5.5`，`claude-sonnet-5` 仍使用 Sonnet 5。模型目录新增 Sonnet 5.5，上下文上限为 100 万 token。[Kiro 发布说明](https://kiro.dev/changelog/models/claude-sonnet-5-5/)
 - 修复 Opus 5.5 和 Haiku 5.5 的模型映射。`claude-opus-5-5` 和 `claude-opus-5.5` 均使用 `claude-opus-5.5`，`claude-haiku-5-5` 和 `claude-haiku-5.5` 均使用 `claude-haiku-5.5`。三个协议共用的目录增至 21 项，新增两项的上下文上限均为 100 万 token。[Kiro 模型说明](https://kiro.dev/docs/models/available-models/)
 
+## [0.23.0] - 2026-12-12
+
+### Changed
+
+- **CLI 客户端身份升级至官方 3.10.2。** 默认 `kiroCliVersion` 从 `3.3.0` 升到 `3.10.2`,对齐官方 Kiro CLI 当前版本。基于官方 3.10.2 安装包取证:端点(`runtime`/`management.{region}.kiro.dev`)、调用风格(`x-amz-target` RPC、`AmazonCodeWhispererStreamingService.GenerateAssistantResponse`)、UA 结构(`…app/AmazonQ-For-CLI md/appVersion-<版本>`)、`origin`(`KIRO_CLI`)均未变,仅版本号变化(底层 crate 虽重构为 chat-cli-v2,但上游请求指纹不变)。用真实 social 账号以 CLI 身份实测对话、模型列表、余额、联网搜索四条调用均 200。CLI 为可选兜底身份,默认仍为 `ide-runtime`;未显式设 `kiroCliVersion` 的部署升级后自动用 `3.10.2`。
+
+## [0.22.0] - 2026-12-12
+
+### Changed
+
+- **IDE 客户端身份升级至官方 1.7.25。** 默认 IDE 版本从 `1.4.178` 升到 `1.7.25`,内置 agent 运行时(KAS)版本从 `0.66.102-hotfix.1` 升到 `0.66.164`,对齐官方 Kiro IDE 当前形态。上游端点(`runtime`/`management.{region}.kiro.dev`)、路由、请求体结构、`origin`(`AI_EDITOR`)、UA 结构(`KiroIDE-<版本>-<机器码>` 加 `KAS/<agent 版本>`)、`x-amzn-kiro-attempt` 均保持不变;CLI 身份(`kiroCliVersion`)与 Node 版本保持不变。对话、模型列表、余额、联网搜索四条调用均已用真实账号验证可用。未显式设置 `kiroVersion` 的部署升级后自动使用 `1.7.25`;要锁定旧版本请在 `config.json` 显式写明 `kiroVersion`。
+
 ## [0.21.0] - 2026-11-15
 
 ### Changed
