@@ -133,9 +133,6 @@ impl StreamUsageGuard {
 
         let (input_tokens, output_tokens) = self.token_counts();
         let (input_tokens, output_tokens) = (input_tokens as i32, output_tokens as i32);
-        // 按定价表换算美元等值成本;store-key 的消费上限即按它累计,不能恒记 0。
-        let estimated_cost =
-            crate::stats::pricing::calculate_cost(&self.model, input_tokens, output_tokens);
         let credits = self.metering.as_ref().map(|m| m.credits);
         let cache_read = self
             .metering
@@ -145,6 +142,14 @@ impl StreamUsageGuard {
             .metering
             .as_ref()
             .and_then(|m| m.cache_creation_input_tokens);
+        // 按定价表换算美元等值成本(含缓存读写倍率);store-key 的消费上限即按它累计,不能恒记 0。
+        let estimated_cost = crate::stats::pricing::calculate_cost_with_cache(
+            &self.model,
+            input_tokens,
+            output_tokens,
+            cache_read.unwrap_or(0),
+            cache_creation.unwrap_or(0),
+        );
         let usage = self.usage.clone();
         let model = self.model.clone();
         let (credential_id, api_key_id, now_unix) =

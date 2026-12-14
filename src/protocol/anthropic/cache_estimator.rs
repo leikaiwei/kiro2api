@@ -15,8 +15,10 @@ use super::types::MessagesRequest;
 pub const MIN_CACHEABLE_TOKENS: u32 = 1024;
 /// 缓存前缀默认有效窗口（5 分钟，与 Anthropic ephemeral prompt cache 对齐）。
 pub const CACHE_TTL_SECS: u64 = 300;
-/// 内存会话缓存条目上限，超限时淘汰最旧条目防止内存增长。
+/// 内存会话缓存条目总上限，超限时淘汰最旧条目防止内存增长。
 const MAX_CACHE_ENTRIES: usize = 2048;
+/// 单个 `(账号, 模型:会话)` 最多保留的前缀分支槽位数，避免同会话或匿名兜底下的并发对话互相覆盖。
+const MAX_SLOTS_PER_KEY: usize = 16;
 
 /// 标准 Anthropic 输入侧三项 token 拆分（严格满足三者之和等于总输入 token）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,45 +44,83 @@ struct Segment {
     tokens: u32,
 }
 
-/// 缓存记录：保存某个 `(账号, 会话)` 最近一次成功请求的缓存区段指纹。
+/// 缓存记录：保存某个 `(账号, 模型:会话)` 一条活跃分支的缓存区段指纹。
 #[derive(Debug, Clone)]
 struct CacheEntry {
     segments: Vec<Segment>,
+    /// 末条消息的内容指纹，用于区分单轮无历史请求的“同请求重试”与“新独立提问”。
+    tail_hash: Option<u64>,
     cached_tokens: u32,
     updated_at: u64,
 }
 
-/// 进程级前缀缓存跟踪器（按账号隔离，与 Kiro 上游缓存隔离边界一致）。
+/// 判断 `shorter` 是否为 `longer` 的前缀（各段 hash 逐一相等）。
+fn is_segment_prefix(shorter: &[Segment], longer: &[Segment]) -> bool {
+    shorter.len() <= longer.len()
+        && shorter
+            .iter()
+            .zip(longer.iter())
+            .all(|(a, b)| a.hash == b.hash)
+}
+
+/// 进程级前缀缓存跟踪器（按账号隔离，与 Kiro 上游缓存隔离边界一致；同 key 支持多槽防并发踩踏）。
 #[derive(Debug, Default)]
 pub struct CacheTracker {
-    entries: HashMap<(u32, String), CacheEntry>,
+    entries: HashMap<(u32, String), Vec<CacheEntry>>,
 }
 
 impl CacheTracker {
-    /// 清理过期条目并在超出容量上限时淘汰最旧的一批。
+    /// 统计当前跟踪器内的总槽位数。
+    fn total_slots(&self) -> usize {
+        self.entries.values().map(Vec::len).sum()
+    }
+
+    /// 清理过期条目并在超出总容量上限时淘汰全局最旧的一批槽位。
     fn prune(&mut self, now_unix: u64) {
-        self.entries
-            .retain(|_, v| now_unix.saturating_sub(v.updated_at) <= CACHE_TTL_SECS);
-        if self.entries.len() > MAX_CACHE_ENTRIES {
-            let mut by_age: Vec<((u32, String), u64)> = self
-                .entries
-                .iter()
-                .map(|(k, v)| (k.clone(), v.updated_at))
-                .collect();
-            by_age.sort_by_key(|(_, ts)| *ts);
-            let remove_count = self.entries.len() - MAX_CACHE_ENTRIES + 64;
-            for (k, _) in by_age.into_iter().take(remove_count) {
-                self.entries.remove(&k);
+        for slots in self.entries.values_mut() {
+            slots.retain(|v| now_unix.saturating_sub(v.updated_at) <= CACHE_TTL_SECS);
+        }
+        self.entries.retain(|_, slots| !slots.is_empty());
+
+        let total = self.total_slots();
+        if total > MAX_CACHE_ENTRIES {
+            let mut by_age: Vec<((u32, String), usize, u64)> = Vec::with_capacity(total);
+            for (k, slots) in &self.entries {
+                for (idx, v) in slots.iter().enumerate() {
+                    by_age.push((k.clone(), idx, v.updated_at));
+                }
+            }
+            by_age.sort_by_key(|(_, _, ts)| *ts);
+            let remove_count = total - MAX_CACHE_ENTRIES + 64;
+            let mut to_remove: HashMap<(u32, String), Vec<usize>> = HashMap::new();
+            for (k, idx, _) in by_age.into_iter().take(remove_count) {
+                to_remove.entry(k).or_default().push(idx);
+            }
+            for (k, mut indices) in to_remove {
+                if let Some(slots) = self.entries.get_mut(&k) {
+                    indices.sort_unstable_by(|a, b| b.cmp(a));
+                    for idx in indices {
+                        if idx < slots.len() {
+                            slots.swap_remove(idx);
+                        }
+                    }
+                    if slots.is_empty() {
+                        self.entries.remove(&k);
+                    }
+                }
             }
         }
     }
 
     /// 预估本轮请求的缓存拆分（不修改跟踪器状态；仅在请求成功后由 `commit` 落盘）。
+    #[allow(clippy::too_many_arguments)]
     fn preview(
         &self,
         credential_id: u32,
         session_key: &str,
         segments: &[Segment],
+        has_history: bool,
+        tail_hash: Option<u64>,
         total_input: u32,
         now_unix: u64,
     ) -> CacheBreakdown {
@@ -105,17 +145,28 @@ impl CacheTracker {
         let matched_tokens = self
             .entries
             .get(&(credential_id, session_key.to_string()))
-            .filter(|e| now_unix.saturating_sub(e.updated_at) <= CACHE_TTL_SECS)
-            .map(|entry| {
-                let mut matched = 0u32;
-                for (cur, prev) in segments.iter().zip(entry.segments.iter()) {
-                    if cur.hash == prev.hash {
-                        matched = matched.saturating_add(cur.tokens);
-                    } else {
-                        break;
-                    }
-                }
-                matched.min(entry.cached_tokens)
+            .map(|slots| {
+                slots
+                    .iter()
+                    .filter(|e| now_unix.saturating_sub(e.updated_at) <= CACHE_TTL_SECS)
+                    .filter(|e| {
+                        // 无对话历史的单轮请求：Kiro 将 system 并入 currentMessage，
+                        // 不同提问不会跨单轮复用缓存，仅同请求重试（末条消息指纹相同）才允许命中。
+                        has_history || (tail_hash.is_some() && e.tail_hash == tail_hash)
+                    })
+                    .map(|entry| {
+                        let mut matched = 0u32;
+                        for (cur, prev) in segments.iter().zip(entry.segments.iter()) {
+                            if cur.hash == prev.hash {
+                                matched = matched.saturating_add(cur.tokens);
+                            } else {
+                                break;
+                            }
+                        }
+                        matched.min(entry.cached_tokens)
+                    })
+                    .max()
+                    .unwrap_or(0)
             })
             .unwrap_or(0);
 
@@ -131,11 +182,14 @@ impl CacheTracker {
     }
 
     /// 请求成功后记录当前缓存区段指纹，供同账号后续轮次命中。
+    #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
         credential_id: u32,
         session_key: String,
         segments: Vec<Segment>,
+        has_history: bool,
+        tail_hash: Option<u64>,
         cached_tokens: u32,
         now_unix: u64,
     ) {
@@ -143,26 +197,94 @@ impl CacheTracker {
             return;
         }
         let key = (credential_id, session_key);
-        if self
-            .entries
-            .get(&key)
-            .is_some_and(|entry| entry.updated_at > now_unix)
+
+        // 先定位同一对话分支的最长匹配槽位：
+        // - 多轮对话：优先原地升级已有最长前缀槽（避免长对话占满槽位，且不误伤并发分支）
+        // - 单轮无历史：仅当 segments 与 tail_hash 完全一致时视为同一槽
+        let target_idx = self.entries.get(&key).and_then(|slots| {
+            if has_history {
+                slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| is_segment_prefix(&e.segments, &segments))
+                    .max_by_key(|(_, e)| (e.segments.len(), e.updated_at))
+                    .map(|(i, _)| i)
+            } else {
+                slots
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| {
+                        e.segments.len() == segments.len()
+                            && is_segment_prefix(&e.segments, &segments)
+                            && e.tail_hash == tail_hash
+                    })
+                    .map(|(i, _)| i)
+            }
+        });
+
+        if let Some(idx) = target_idx
+            && self
+                .entries
+                .get(&key)
+                .and_then(|slots| slots.get(idx))
+                .is_some_and(|entry| entry.updated_at > now_unix)
         {
             return;
         }
+
         if cached_tokens < MIN_CACHEABLE_TOKENS {
-            self.entries.remove(&key);
+            if let Some(idx) = target_idx
+                && let Some(slots) = self.entries.get_mut(&key)
+            {
+                slots.swap_remove(idx);
+                if slots.is_empty() {
+                    self.entries.remove(&key);
+                }
+            }
             return;
         }
+
         self.prune(now_unix);
-        self.entries.insert(
-            key,
-            CacheEntry {
-                segments,
-                cached_tokens,
-                updated_at: now_unix,
-            },
-        );
+        let new_entry = CacheEntry {
+            segments,
+            tail_hash,
+            cached_tokens,
+            updated_at: now_unix,
+        };
+        let slots = self.entries.entry(key).or_default();
+        // prune 后索引可能变化，重新查找待原地更新的槽位
+        let update_idx = if has_history {
+            slots
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| is_segment_prefix(&e.segments, &new_entry.segments))
+                .max_by_key(|(_, e)| (e.segments.len(), e.updated_at))
+                .map(|(i, _)| i)
+        } else {
+            slots
+                .iter()
+                .enumerate()
+                .find(|(_, e)| {
+                    e.segments.len() == new_entry.segments.len()
+                        && is_segment_prefix(&e.segments, &new_entry.segments)
+                        && e.tail_hash == new_entry.tail_hash
+                })
+                .map(|(i, _)| i)
+        };
+
+        if let Some(idx) = update_idx {
+            if slots[idx].updated_at <= now_unix {
+                slots[idx] = new_entry;
+            }
+        } else {
+            if slots.len() >= MAX_SLOTS_PER_KEY
+                && let Some((oldest_idx, _)) =
+                    slots.iter().enumerate().min_by_key(|(_, e)| e.updated_at)
+            {
+                slots.swap_remove(oldest_idx);
+            }
+            slots.push(new_entry);
+        }
     }
 }
 
@@ -183,6 +305,8 @@ pub struct CacheEstimateContext {
     credential_id: u32,
     session_key: String,
     segments: Vec<Segment>,
+    has_history: bool,
+    tail_hash: Option<u64>,
     total_input: u32,
     initial: CacheBreakdown,
 }
@@ -199,12 +323,13 @@ fn hash_bytes(tag: u8, bytes: &[u8]) -> u64 {
     h.finish()
 }
 
-/// 把请求拆分为有序内容段并按 `total_input` 等比归一化各段 token 数。
-fn build_segments(req: &MessagesRequest, total_input: u32) -> Vec<Segment> {
+/// 把请求拆分为有序内容段并按 `total_input` 等比归一化各段 token 数，同时返回末条消息指纹。
+fn build_segments(req: &MessagesRequest, total_input: u32) -> (Vec<Segment>, Option<u64>) {
     use crate::kiro::convert::estimate_tokens;
 
     let mut raw: Vec<(u64, usize)> = Vec::new();
     let mut prefix_count = 0usize;
+    let mut tail_hash = None;
 
     // 1) tools 定义段
     if let Some(tools) = &req.tools {
@@ -231,17 +356,17 @@ fn build_segments(req: &MessagesRequest, total_input: u32) -> Vec<Segment> {
     for (idx, m) in req.messages.iter().enumerate() {
         // 指纹保留图片内容，计量与整轮输入共用同一权重。
         let serialized = serde_json::to_vec(m).unwrap_or_default();
-        raw.push((
-            hash_bytes(3, &serialized),
-            weighted_content_tokens(&m.content),
-        ));
+        let h = hash_bytes(3, &serialized);
+        raw.push((h, weighted_content_tokens(&m.content)));
         if idx + 1 < msg_len {
             prefix_count += 1;
+        } else {
+            tail_hash = Some(h);
         }
     }
 
     if raw.is_empty() || total_input == 0 {
-        return Vec::new();
+        return (Vec::new(), tail_hash);
     }
 
     // 按累计边界取整，避免长对话把每段的舍入误差都累加到最后一条。
@@ -258,7 +383,7 @@ fn build_segments(req: &MessagesRequest, total_input: u32) -> Vec<Segment> {
         });
         assigned = end;
     }
-    segments
+    (segments, tail_hash)
 }
 
 /// 解析请求级会话标识：优先 `x-kiro-session`，其次 `metadata.user_id`，最后用首段指纹兜底。
@@ -315,7 +440,7 @@ impl CacheEstimateContext {
         header_session: Option<&str>,
         total_input: u32,
     ) -> Self {
-        let segments = build_segments(req, total_input);
+        let (segments, tail_hash) = build_segments(req, total_input);
         let session = resolve_session_key(req, header_session, &segments);
         let model =
             crate::kiro::convert::map_model(&req.model).unwrap_or_else(|| req.model.clone());
@@ -323,6 +448,8 @@ impl CacheEstimateContext {
             credential_id,
             session_key: format!("{model}:{session}"),
             segments,
+            has_history: req.messages.len() >= 2,
+            tail_hash,
             total_input,
             initial: CacheBreakdown::default(),
         }
@@ -333,6 +460,8 @@ impl CacheEstimateContext {
             self.credential_id,
             &self.session_key,
             &self.segments,
+            self.has_history,
+            self.tail_hash,
             self.total_input,
             now_unix,
         );
@@ -401,6 +530,8 @@ impl CacheEstimateContext {
                 self.credential_id,
                 self.session_key,
                 self.segments,
+                self.has_history,
+                self.tail_hash,
                 bd.cache_read_input_tokens + bd.cache_creation_input_tokens,
                 now_unix,
             );
@@ -651,5 +782,157 @@ mod tests {
         let bd2 = ctx2.finalize_with_tracker(&mut tracker, 21000, 50, None, None, Some(0.50), 1030);
         assert_eq!(bd2, preview);
         assert_eq!(bd2.total_input(), 21000);
+    }
+
+    #[test]
+    fn concurrent_conversations_under_same_session_key_do_not_evict_each_other() {
+        // 模拟同一账号、同一匿名/用户键下两条并发多轮对话（例如主对话与子代理）交替请求
+        let mut tracker = CacheTracker::default();
+        let big_sys = "shared system prompt ".repeat(800);
+
+        let conv_a1 = make_req(
+            &big_sys,
+            vec![
+                ("user", &"branch A turn 1 ".repeat(100)),
+                ("assistant", &"branch A reply 1 ".repeat(100)),
+                ("user", "branch A q2"),
+            ],
+            None,
+        );
+        let conv_b1 = make_req(
+            &big_sys,
+            vec![
+                ("user", &"branch B turn 1 ".repeat(150)),
+                ("assistant", &"branch B reply 1 ".repeat(150)),
+                ("user", "branch B q2"),
+            ],
+            None,
+        );
+
+        let bd_a1 = CacheEstimateContext::prepare_with_tracker(&tracker, 3, &conv_a1, None, 12000, 1000)
+            .finalize_with_tracker(&mut tracker, 12000, 50, None, None, None, 1000);
+        assert_eq!(bd_a1.cache_read_input_tokens, 0);
+
+        // B1 与 A1 共享 system 前缀，应命中 system 部分且不覆写 A1 的分支槽
+        let bd_b1 = CacheEstimateContext::prepare_with_tracker(&tracker, 3, &conv_b1, None, 15000, 1005)
+            .finalize_with_tracker(&mut tracker, 15000, 50, None, None, None, 1005);
+        assert!(bd_b1.cache_read_input_tokens >= MIN_CACHEABLE_TOKENS);
+
+        // 紧接着 A2 延续 A1：必须完整命中 A1（含 A1 的历史），而不是被 B1 覆写掉
+        let conv_a2 = make_req(
+            &big_sys,
+            vec![
+                ("user", &"branch A turn 1 ".repeat(100)),
+                ("assistant", &"branch A reply 1 ".repeat(100)),
+                ("user", "branch A q2"),
+                ("assistant", &"branch A reply 2 ".repeat(80)),
+                ("user", "branch A q3"),
+            ],
+            None,
+        );
+        let bd_a2 = CacheEstimateContext::prepare_with_tracker(&tracker, 3, &conv_a2, None, 13000, 1010)
+            .finalize_with_tracker(&mut tracker, 13000, 50, None, None, None, 1010);
+        assert!(
+            bd_a2.cache_read_input_tokens >= 11000,
+            "A2 应命中完整 A1 前缀而非被 B1 挤掉: {bd_a2:?}"
+        );
+        assert_eq!(bd_a2.total_input(), 13000);
+
+        // 紧接着 B2 延续 B1：同样必须完整命中 B1
+        let conv_b2 = make_req(
+            &big_sys,
+            vec![
+                ("user", &"branch B turn 1 ".repeat(150)),
+                ("assistant", &"branch B reply 1 ".repeat(150)),
+                ("user", "branch B q2"),
+                ("assistant", &"branch B reply 2 ".repeat(80)),
+                ("user", "branch B q3"),
+            ],
+            None,
+        );
+        let bd_b2 = CacheEstimateContext::prepare_with_tracker(&tracker, 3, &conv_b2, None, 16000, 1015)
+            .finalize_with_tracker(&mut tracker, 16000, 50, None, None, None, 1015);
+        assert!(
+            bd_b2.cache_read_input_tokens >= 14000,
+            "B2 应命中完整 B1 前缀而非被 A2 挤掉: {bd_b2:?}"
+        );
+        assert_eq!(bd_b2.total_input(), 16000);
+    }
+
+    #[test]
+    fn distinct_single_turn_requests_do_not_false_hit_each_other() {
+        let mut tracker = CacheTracker::default();
+        let big_sys = "shared system prompt ".repeat(1000);
+
+        // 单轮请求 1：写入缓存
+        let s1 = make_req(&big_sys, vec![("user", "first single turn task")], None);
+        let bd1 = CacheEstimateContext::prepare_with_tracker(&tracker, 1, &s1, None, 10000, 1000)
+            .finalize_with_tracker(&mut tracker, 10000, 20, None, None, None, 1000);
+        assert_eq!(bd1.cache_read_input_tokens, 0);
+        assert!(bd1.cache_creation_input_tokens >= 9000);
+
+        // 单轮请求 2（不同提问，无对话历史）：不得假命中单轮请求 1 的缓存
+        let s2 = make_req(&big_sys, vec![("user", "completely different single turn task")], None);
+        let bd2 = CacheEstimateContext::prepare_with_tracker(&tracker, 1, &s2, None, 10100, 1010)
+            .finalize_with_tracker(&mut tracker, 10100, 20, None, None, None, 1010);
+        assert_eq!(
+            bd2.cache_read_input_tokens, 0,
+            "独立单轮请求不应跨提问假命中: {bd2:?}"
+        );
+        assert!(bd2.cache_creation_input_tokens >= 9000);
+
+        // 单轮请求 1 原样重试（末条消息指纹相同）：允许命中
+        let s1_retry =
+            CacheEstimateContext::prepare_with_tracker(&tracker, 1, &s1, None, 10000, 1015);
+        assert!(
+            s1_retry.initial_breakdown().cache_read_input_tokens >= 9000,
+            "同一单轮重试应允许命中: {:?}",
+            s1_retry.initial_breakdown()
+        );
+
+        // 从单轮请求 2 进入第 2 轮（已有 history）：应命中 system 前缀缓存
+        let s2_turn2 = make_req(
+            &big_sys,
+            vec![
+                ("user", "completely different single turn task"),
+                ("assistant", "answer"),
+                ("user", "follow-up"),
+            ],
+            None,
+        );
+        let bd2_t2 =
+            CacheEstimateContext::prepare_with_tracker(&tracker, 1, &s2_turn2, None, 10300, 1020)
+                .initial_breakdown();
+        assert!(
+            bd2_t2.cache_read_input_tokens >= 9000,
+            "进入多轮续聊后应命中首轮 system 缓存: {bd2_t2:?}"
+        );
+    }
+
+    #[test]
+    fn per_key_slot_limit_evicts_oldest_branch() {
+        let mut tracker = CacheTracker::default();
+        let big_sys = "shared system prompt ".repeat(800);
+
+        // 连续写入超过 MAX_SLOTS_PER_KEY 条不同的独立多轮分支
+        for i in 0..(MAX_SLOTS_PER_KEY + 4) {
+            let msg = format!("unique branch {i} payload ").repeat(60);
+            let req = make_req(
+                &big_sys,
+                vec![("user", &msg), ("assistant", "ok"), ("user", "next")],
+                Some("busy-user"),
+            );
+            CacheEstimateContext::prepare_with_tracker(
+                &tracker,
+                1,
+                &req,
+                None,
+                8000,
+                1000 + i as u64,
+            )
+            .finalize_with_tracker(&mut tracker, 8000, 10, None, None, None, 1000 + i as u64);
+        }
+
+        assert!(tracker.total_slots() <= MAX_SLOTS_PER_KEY);
     }
 }

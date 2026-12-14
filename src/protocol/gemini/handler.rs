@@ -144,10 +144,15 @@ impl StreamUsageGuard {
             .metering
             .as_ref()
             .and_then(|m| m.cache_creation_input_tokens);
-        // estimated_cost 按定价表由两侧 token 换算(见 stats::pricing);input 侧有真实计量时
+        // estimated_cost 按定价表由两侧 token 换算(含缓存读写倍率,见 stats::pricing);input 侧有真实计量时
         // 才非 0,与 anthropic 非流式口径一致。
-        let estimated_cost =
-            crate::stats::pricing::calculate_cost(&self.model, input_tokens, output_tokens);
+        let estimated_cost = crate::stats::pricing::calculate_cost_with_cache(
+            &self.model,
+            input_tokens,
+            output_tokens,
+            cache_read.unwrap_or(0),
+            cache_creation.unwrap_or(0),
+        );
         let usage = self.usage.clone();
         let model = self.model.clone();
         let (credential_id, api_key_id, now_unix) =

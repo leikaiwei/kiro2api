@@ -910,8 +910,12 @@ async fn select_and_call_verified(
                                     req.model.clone(),
                                     input,
                                     output,
-                                    crate::stats::pricing::calculate_cost(
-                                        &req.model, input, output,
+                                    crate::stats::pricing::calculate_cost_with_cache(
+                                        &req.model,
+                                        input,
+                                        output,
+                                        m.cache_read_input_tokens.unwrap_or(0),
+                                        m.cache_creation_input_tokens.unwrap_or(0),
                                     ),
                                     Some(m.credits),
                                     client_ip.clone(),
@@ -1558,10 +1562,12 @@ pub async fn relay_core_outcome(
     out.usage.cache_read_input_tokens = Some(bd.cache_read_input_tokens);
     out.usage.credits_used = credits.filter(|c| c.is_finite() && *c >= 0.0);
     let (final_cache_read, final_cache_creation) = recorded_cache(bd, metering.as_ref());
-    let estimated_cost = crate::stats::pricing::calculate_cost(
+    let estimated_cost = crate::stats::pricing::calculate_cost_with_cache(
         &req.model,
         input_tokens as i32,
         out.usage.output_tokens as i32,
+        final_cache_read.unwrap_or(0),
+        final_cache_creation.unwrap_or(0),
     );
     state
         .stats
@@ -1721,9 +1727,14 @@ impl StreamUsageGuard {
                     .and_then(|m| m.cache_creation_input_tokens),
             ),
         };
-        // estimated_cost 按定价表由两侧 token 换算(见 stats::pricing)。
-        let estimated_cost =
-            crate::stats::pricing::calculate_cost(&self.model, input_tokens, output_tokens);
+        // estimated_cost 按定价表由输入（含缓存读写倍率）与输出 token 换算(见 stats::pricing)。
+        let estimated_cost = crate::stats::pricing::calculate_cost_with_cache(
+            &self.model,
+            input_tokens,
+            output_tokens,
+            cache_read.unwrap_or(0),
+            cache_creation.unwrap_or(0),
+        );
 
         let usage = self.usage.clone();
         let model = self.model.clone();
