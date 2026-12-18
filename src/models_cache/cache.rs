@@ -108,6 +108,11 @@ impl ModelsCache {
     pub async fn is_empty(&self) -> bool {
         self.inner.read().await.is_empty()
     }
+
+    /// 返回当前缓存里所有凭据的模型快照副本(包含已过期条目,供管理端按账号观测)。
+    pub async fn get_all_snapshots(&self) -> HashMap<String, ModelsSnapshot> {
+        self.inner.read().await.clone()
+    }
 }
 
 #[cfg(test)]

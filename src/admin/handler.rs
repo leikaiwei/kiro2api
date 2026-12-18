@@ -511,13 +511,21 @@ fn spawn_lazy_refresh(state: MessagesState, now: u64) {
     });
 }
 
-/// 对单个凭据实拉一次上游模型清单并回填缓存;成功返回归约后的条目数,失败回传携带
+/// 将模型信息切片归约为去重、按 id 升序排列的模型 ID 列表。
+fn sorted_model_ids(models: &[crate::models_cache::ModelInfo]) -> Vec<String> {
+    let mut ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// 对单个凭据实拉一次上游模型清单并回填缓存;成功返回归约后的模型列表,失败回传携带
 /// 状态码+上游说明文字的 [`ModelsError`](供上层把真因透出到响应/日志)。
 async fn refresh_one(
     state: &MessagesState,
     cred: &crate::kiro::credential::Credential,
     now: u64,
-) -> Result<usize, crate::models_cache::ModelsError> {
+) -> Result<Vec<crate::models_cache::ModelInfo>, crate::models_cache::ModelsError> {
     // 集中保鲜:先确保 access_token 新鲜(即将过期则刷新并写回活池),再拉模型清单。
     match crate::models_cache::fetch_available_models_fresh(
         &state.control_client,
@@ -531,9 +539,8 @@ async fn refresh_one(
     {
         Ok(resp) => {
             let infos = resp.to_model_infos();
-            let n = infos.len();
-            state.models_cache.put(cred.id.clone(), infos, now).await;
-            Ok(n)
+            state.models_cache.put(cred.id.clone(), infos.clone(), now).await;
+            Ok(infos)
         }
         Err(e) => {
             // 数据面逐账号失败记 WARN(带账号 id + 状态码 + 上游短说明,绝不含令牌),
@@ -545,8 +552,33 @@ async fn refresh_one(
     }
 }
 
+/// `GET /api/admin/credentials/models`:只读返回内存缓存中每个账号的模型清单快照。
+/// 包含已过期但尚未被覆盖的历史快照,并用 `fresh` 标记是否仍在 TTL 内。
+pub async fn credentials_models(State(state): State<MessagesState>) -> Response {
+    let now = now_unix();
+    let snaps = state.models_cache.get_all_snapshots().await;
+    let mut credentials = serde_json::Map::new();
+    for (id, snap) in snaps {
+        let models = sorted_model_ids(&snap.models);
+        credentials.insert(
+            id,
+            json!({
+                "count": models.len(),
+                "models": models,
+                "fetchedAtUnix": snap.fetched_at_unix,
+                "fresh": snap.is_fresh(now),
+            }),
+        );
+    }
+    Json(json!({
+        "ttlSecs": crate::models_cache::MODELS_TTL_SECS,
+        "credentials": credentials,
+    }))
+    .into_response()
+}
+
 /// `POST /api/admin/credentials/{id}/models/refresh`:按需实拉单个账号的模型清单并回填缓存。
-/// 未知/禁用 id → 404;上游失败 → 502;成功 → `{success, count}`。
+/// 未知 id → 404;上游失败 → 502;成功 → `{success, id, count, models, fetchedAtUnix}`。
 pub async fn refresh_credential_models(
     State(state): State<MessagesState>,
     Path(id): Path<String>,
@@ -560,7 +592,17 @@ pub async fn refresh_credential_models(
         return not_found(&id);
     };
     match refresh_one(&state, &cred, now).await {
-        Ok(count) => Json(json!({ "success": true, "id": id, "count": count })).into_response(),
+        Ok(infos) => {
+            let models = sorted_model_ids(&infos);
+            Json(json!({
+                "success": true,
+                "id": id,
+                "count": models.len(),
+                "models": models,
+                "fetchedAtUnix": now,
+            }))
+            .into_response()
+        }
         // 把 ModelsError 的 Display(含状态码+上游说明,如 HTTP 403: Your User ID ... suspended)
         // 直接透到响应,让前端能显示真因而非泛化的 "failed to fetch models"。
         Err(e) => (
@@ -571,18 +613,33 @@ pub async fn refresh_credential_models(
     }
 }
 
+/// `POST /api/admin/credentials/models/refresh` 可选查询参数。
+#[derive(Debug, Default, Deserialize)]
+pub struct RefreshModelsQuery {
+    /// true 时逐个刷新所有目标账号（不按档位折叠为代表账号），用于排查单账号模型缩水。
+    #[serde(default)]
+    pub all: bool,
+    /// true 时同时包含已禁用账号（仅 `all=true` 时生效）。
+    #[serde(default)]
+    pub include_disabled: bool,
+}
+
+/// 全账号刷新并发上限，避免一次性打爆上游控制面。
+const ALL_MODELS_REFRESH_CONCURRENCY: usize = 4;
+
 /// 未知档位的有界发现:并集连续 K 次成功无增长即停(其它档位很可能已被涵盖)。
 const DISCOVERY_STALL_LIMIT: usize = 3;
 /// 未知档位的有界发现:总成功数上限(防冷启动全池串行刷 175 账号)。
 const DISCOVERY_SUCCESS_CAP: usize = 12;
 
-/// `POST /api/admin/credentials/models/refresh`:按订阅档位刷新模型清单并回填缓存。
+/// `POST /api/admin/credentials/models/refresh`:按订阅档位刷新模型清单并回填缓存；
+/// 当传入 `?all=true` 时改为逐个并发刷新所有目标账号并返回逐账号模型清单 `results`。
 ///
 /// 背景:`get_union` 会跨账号去重取并集,而**不同订阅档位服务不同模型**
 /// (KIRO FREE ≈ 9 个,KIRO PRO+ ≈ 18 个)。旧实现"首个账号成功即停"只会缓存
 /// 一个档位、漏掉另一档位的模型;而串行刷全部 ~175 账号又太慢(60s+)且猛打上游。
 ///
-/// 本实现按档位精确刷新,保证**每个已知档位**各出一个代表账号、并集自然涵盖全档位模型:
+/// 本实现默认按档位精确刷新,保证**每个已知档位**各出一个代表账号、并集自然涵盖全档位模型:
 /// 1. 快照池内**可用**凭据(口径见 `Pool::snapshot_active_credentials`)。
 /// 2. 用 `balance.tier_of(id)` 按档位分组:每个**已知**档位挑一个代表账号;
 ///    档位未缓存的账号(如冷启动余额缓存尚空)归入 `unknown` 列表。
@@ -594,8 +651,76 @@ const DISCOVERY_SUCCESS_CAP: usize = 12;
 ///
 /// 返回 `{ success:true, refreshed, failed, errors, tiers:[已涵盖的档位列表] }`。
 /// 若无任何已知档位且发现也一无所获 → `refreshed` 可能为 0(优雅兜底,UI 据此提示)。
-pub async fn refresh_all_models(State(state): State<MessagesState>) -> Response {
+pub async fn refresh_all_models(
+    State(state): State<MessagesState>,
+    Query(q): Query<RefreshModelsQuery>,
+) -> Response {
     let now = now_unix();
+    if q.all {
+        let creds = {
+            let pool = state.pool.lock().await;
+            if q.include_disabled {
+                pool.snapshot_credentials()
+            } else {
+                pool.snapshot_active_credentials(now)
+            }
+        };
+        let total = creds.len();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(ALL_MODELS_REFRESH_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+        for cred in creds {
+            let st = state.clone();
+            let permit_sem = sem.clone();
+            join_set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await;
+                let res = refresh_one(&st, &cred, now).await;
+                (cred.id, res)
+            });
+        }
+
+        let mut refreshed = 0usize;
+        let mut errors: Vec<serde_json::Value> = Vec::new();
+        let mut results = serde_json::Map::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((cid, Ok(infos))) => {
+                    refreshed += 1;
+                    let models = sorted_model_ids(&infos);
+                    results.insert(
+                        cid,
+                        json!({
+                            "count": models.len(),
+                            "models": models,
+                            "fetchedAtUnix": now,
+                        }),
+                    );
+                }
+                Ok((cid, Err(e))) => {
+                    errors.push(json!({ "id": id_as_number(&cid), "error": e.to_string() }));
+                }
+                Err(e) => {
+                    errors.push(json!({ "id": 0, "error": format!("task join error: {e}") }));
+                }
+            }
+        }
+        let failed = errors.len();
+        if failed > 0 {
+            tracing::warn!("全账号模型刷新: 共 {total}, {refreshed} 成功, {failed} 失败");
+        } else {
+            tracing::info!("全账号模型刷新: 共 {total}, {refreshed} 成功, {failed} 失败");
+        }
+        return Json(json!({
+            "success": true,
+            "mode": "all",
+            "total": total,
+            "refreshed": refreshed,
+            "failed": failed,
+            "errors": errors,
+            "results": results,
+        }))
+        .into_response();
+    }
+
     // 只取池子认为**可用**的账号。此前按持久 `disabled` 过滤,于是运行期已判封禁 /
     // 额度耗尽未到恢复时刻 / 正在冷却的账号照样被拿去实拉:那些请求注定失败,除了把一批
     // 已经出问题的凭据挨个送到上游面前之外什么也换不来。判"谁还能用"只有池子说了算。
@@ -4439,6 +4564,123 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
         // 两个不同档位各刷一个代表 → 2 次尝试(此处均因不可达 host 失败)。
         assert_eq!(v["failed"], 2, "每个不同档位各出一个代表: {v}");
+    }
+
+    /// `?all=true` 模式必须逐个刷新所有可用账号，即使同属一个订阅档位也不折叠。
+    #[tokio::test]
+    async fn refresh_all_models_with_all_true_does_not_collapse_same_tier() {
+        let mut a = cred("7");
+        let mut b = cred("8");
+        let mut c = cred("9");
+        c.disabled = true;
+        a.region = "invalid-region-does-not-resolve".into();
+        b.region = "invalid-region-does-not-resolve".into();
+        c.region = "invalid-region-does-not-resolve".into();
+        let state = state_with(vec![a, b, c], cfg_with_temp_creds());
+        let now = super::now_unix();
+        for id in ["7", "8", "9"] {
+            state
+                .balance
+                .put(
+                    id,
+                    crate::balance::BalanceSnapshot {
+                        subscription_title: Some("KIRO PRO".into()),
+                        current_usage: 1.0,
+                        usage_limit: 100.0,
+                        remaining: 99.0,
+                        usage_percentage: 1.0,
+                        next_reset_at: None,
+                        fetched_at_unix: now,
+                    },
+                )
+                .await;
+        }
+        let app = admin_api_router(state.clone());
+        // 不含禁用账号: 仅刷 7、8 两个可用账号
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/admin/credentials/models/refresh?all=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(v["mode"], "all");
+        assert_eq!(v["total"], 2);
+        assert_eq!(v["failed"], 2, "all=true 应逐个刷新全部可用账号: {v}");
+
+        // include_disabled=true: 连禁用账号 9 也一并尝试
+        let resp2 = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/admin/credentials/models/refresh?all=true&include_disabled=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), HttpStatusCode::OK);
+        let v2: serde_json::Value = serde_json::from_str(&body_string(resp2).await).unwrap();
+        assert_eq!(v2["total"], 3);
+        assert_eq!(v2["failed"], 3, "include_disabled=true 应包含禁用账号: {v2}");
+    }
+
+    /// `GET /api/admin/credentials/models` 按账号返回内存中的模型快照与新鲜度标记。
+    #[tokio::test]
+    async fn credentials_models_returns_per_account_snapshots() {
+        let state = state_with(vec![cred("4"), cred("6")], cfg_with_temp_creds());
+        let now = super::now_unix();
+        let mk = |id: &str| crate::models_cache::ModelInfo {
+            id: id.into(),
+            display_name: id.into(),
+            owned_by: "anthropic".into(),
+            max_tokens: 200_000,
+            context_window: None,
+            rate_multiplier: None,
+        };
+        state
+            .models_cache
+            .put("4", vec![mk("claude-sonnet-4.5"), mk("auto")], now)
+            .await;
+        state
+            .models_cache
+            .put(
+                "6",
+                vec![mk("claude-opus-4.6"), mk("claude-sonnet-4.5")],
+                now.saturating_sub(crate::models_cache::MODELS_TTL_SECS + 10),
+            )
+            .await;
+        let app = admin_api_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/admin/credentials/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(v["credentials"]["4"]["count"], 2);
+        assert_eq!(v["credentials"]["4"]["fresh"], true);
+        assert_eq!(
+            v["credentials"]["4"]["models"],
+            json!(["auto", "claude-sonnet-4.5"])
+        );
+        assert_eq!(v["credentials"]["6"]["count"], 2);
+        assert_eq!(v["credentials"]["6"]["fresh"], false);
+        assert_eq!(
+            v["credentials"]["6"]["models"],
+            json!(["claude-opus-4.6", "claude-sonnet-4.5"])
+        );
     }
 
     #[tokio::test]

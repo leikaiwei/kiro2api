@@ -76,6 +76,11 @@ pub fn admin_api_router(state: MessagesState) -> Router {
         .route("/api/admin/login/sso-token", post(handler::login_sso_token))
         .route("/api/admin/config", get(handler::config_view))
         .route("/api/admin/models", get(handler::models))
+        // 按账号维度只读返回模型缓存快照，供网关面板区分展示各账号真实可用模型。
+        .route(
+            "/api/admin/credentials/models",
+            get(handler::credentials_models),
+        )
         // ---- FIX 1 动态模型清单刷新端点 ----
         // 静态段 `models/refresh` 与 `{id}/models/refresh` 不冲突(axum 0.8 静态优先);
         // 前端当前只拉 GET /models,刷新端点为按需手动触发(实拉上游 ListAvailableModels + 回填缓存)。
