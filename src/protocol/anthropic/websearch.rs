@@ -3,11 +3,9 @@
 //! 客户端声明这个工具时,**搜索是服务端做的** —— 不像普通工具那样把调用回给客户端执行。
 //! 上游把这个能力放在 `/mcp` 端点(JSON-RPC),而不是数据面。所以这条请求要在进数据面
 //! 之前被截住:调 MCP 拿结果,再合成一份 Anthropic 形状的响应。
-//!
-//! 此前我们只是**容忍**这个工具声明(v0.11.0 让它不再 400),但从不真的搜索 —— 模型照常
-//! 回一段普通文本,客户端以为搜过了,其实没有。
 use crate::kiro::credential::Credential;
 use crate::kiro::provider::Impersonation;
+use crate::protocol::anthropic::stream::{self, SseEvent};
 use crate::protocol::anthropic::types::MessagesRequest;
 use serde::Deserialize;
 
@@ -44,7 +42,7 @@ pub fn is_web_search_request(req: &MessagesRequest) -> bool {
         .is_some_and(|t| t.len() == 1 && t[0].name.eq_ignore_ascii_case("web_search"))
 }
 
-/// 客户端在做服务端搜索时会加的固定前缀(照观测)。
+/// 客户端在做服务端搜索时会加的固定前缀。
 const QUERY_PREFIX: &str = "Perform a web search for the query: ";
 
 /// 从请求里抠出搜索词。
@@ -85,9 +83,8 @@ pub enum SearchError {
 
 /// 调 MCP 取搜索结果。
 ///
-/// 失败**不让整条请求失败**(由调用方合成一个"没搜到"的响应),但失败这件事必须原样
-/// 交回调用方:此前这里把错误吞掉只返回 `None`,于是"这个账号刚刚被上游拒了"这个事实
-/// 连传都传不出去 —— 账号池什么都学不到,同一个坏号会被一次次挑中去打同一枪。
+/// 这里的失败不等于整条请求失败(由调用方决定怎么回给客户端),但必须原样交回调用方,不要
+/// 吞成"没搜到":调用方要据此反馈账号池。
 pub async fn search(
     client: &reqwest::Client,
     region: &str,
@@ -159,6 +156,37 @@ pub fn to_result_blocks(results: Option<&WebSearchResults>) -> Vec<serde_json::V
         .collect()
 }
 
+/// 流式请求的完整事件序列:搜索词以入参增量给出,结果随内容块一次给全。
+pub fn sse_events(
+    id: &str,
+    model: &str,
+    input_tokens: u32,
+    tool_use_id: &str,
+    query: &str,
+    results: Vec<serde_json::Value>,
+) -> Vec<SseEvent> {
+    vec![
+        stream::message_start(id, model, input_tokens),
+        stream::block_start(
+            0,
+            serde_json::json!({
+                "type": "server_tool_use", "id": tool_use_id, "name": "web_search", "input": {}
+            }),
+        ),
+        stream::input_json_delta(0, &serde_json::json!({ "query": query }).to_string()),
+        stream::content_block_stop(0),
+        stream::block_start(
+            1,
+            serde_json::json!({
+                "type": "web_search_tool_result", "tool_use_id": tool_use_id, "content": results
+            }),
+        ),
+        stream::content_block_stop(1),
+        stream::message_delta("end_turn", 0),
+        stream::message_stop(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +221,51 @@ mod tests {
     ///
     /// 混着别的工具时必须走正常数据面 —— 那种请求里模型要自己决定调哪个工具,
     /// 我们截下来直接搜等于替模型做了决定。
+    #[test]
+    fn stream_events_carry_the_query_and_the_results() {
+        let results = vec![serde_json::json!({ "type": "web_search_result", "title": "T" })];
+        let events = sse_events(
+            "msg_1",
+            "sonnet",
+            9,
+            "srvtoolu_1",
+            "rust \"async\"",
+            results,
+        );
+        let v: Vec<serde_json::Value> = events
+            .iter()
+            .map(|e| {
+                let d: serde_json::Value = serde_json::from_str(&e.data).unwrap();
+                assert_eq!(d["type"], e.event, "事件名与数据里的类型必须一致");
+                d
+            })
+            .collect();
+        let order: Vec<&str> = events.iter().map(|e| e.event).collect();
+        assert_eq!(
+            order,
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        assert_eq!(v[0]["message"]["usage"]["input_tokens"], 9);
+        assert_eq!(v[1]["content_block"]["type"], "server_tool_use");
+        let input = v[2]["delta"]["partial_json"].as_str().unwrap();
+        let input: serde_json::Value = serde_json::from_str(input).unwrap();
+        assert_eq!(input["query"], "rust \"async\"");
+        assert_eq!(v[4]["index"], 1);
+        assert_eq!(v[4]["content_block"]["type"], "web_search_tool_result");
+        assert_eq!(v[4]["content_block"]["tool_use_id"], "srvtoolu_1");
+        assert_eq!(v[4]["content_block"]["content"][0]["title"], "T");
+        assert_eq!(v[6]["delta"]["stop_reason"], "end_turn");
+    }
+
     #[test]
     fn only_a_lone_web_search_tool_is_intercepted() {
         assert!(is_web_search_request(&req_with(
@@ -278,8 +351,8 @@ mod tests {
 
     /// MCP 调用被上游拒绝时,**失败这件事必须传回调用方**。
     ///
-    /// 回归:此前这里把错误吞掉只返回 `None`,调用方无从分辨"搜到了 0 条"和"这个账号
-    /// 刚刚被上游拒了" —— 账号池因此什么都学不到,同一个坏号被一次次挑中去打同一枪。
+    /// 把错误吞掉的话,调用方无从分辨"搜到了 0 条"和"这个账号刚刚被上游拒了",
+    /// 也就没法反馈账号池。
     #[tokio::test]
     async fn a_rejected_mcp_call_is_reported_back_not_swallowed() {
         use wiremock::matchers::{method, path};

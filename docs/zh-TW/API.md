@@ -99,7 +99,7 @@ curl http://localhost:8080/v1/models \
 > 💡 **模型選擇建議**：**可用模型取決於帳號訂閱檔位**。
 > - 免費檔（KIRO FREE）通常只授權 `claude-sonnet-4.5`，適合絕大多數對話與 agent 場景，推薦作為預設選擇。
 > - opus / GPT 等模型需更高檔位授權。
-> - 請求不支援的模型會明確返回 `400`（`INVALID_MODEL_ID`），而非靜默失敗，也**不會瞎重試或誤傷帳號**。
+> - 請求不支援的模型時會先換帳號，全部帳號都不支援才返回 `400`（`INVALID_MODEL_ID`），**不誤傷帳號**。
 >
 > 傳入的模型名以**小寫子字串**比對到 Kiro 內部模型（未匹配到 → `400`）。注意 `/models` 不做檔位過濾，**它列出的模型照樣可能回 `400`（`INVALID_MODEL_ID`）**——但這回只會來自**上游檔位判定**，不會再是本地對映失敗；別把它當成「本帳號已授權」的白名單，請以實際請求的結果為準並處理好 `400`。本服務的串流介面為真正的增量串流，首字一生成即開始推送。
 
@@ -593,7 +593,7 @@ Authorization: Bearer <adminApiKey>
 
 ### PUT /api/admin/config/client-identity
 
-三個欄位均可省略；版本必須是以點分隔的三段非空 ASCII 數字（例如 `1.4.178`），端點只接受 `ide` / `cli`。驗證失敗回傳 400 `{"error":"invalid client identity"}`；設定讀寫失敗回傳 500。只寫入請求中提供的欄位，其他欄位與金鑰原樣保留；不改變執行中的設定，重啟後生效。回應與 `GET` 相同。只修改 IDE 版本不會切換新服務，須選擇 CLI。
+三個欄位均可省略；版本必須是以點分隔的三段非空 ASCII 數字（例如 `1.4.178`），端點只接受 `ide-runtime` / `ide` / `cli`。驗證失敗回傳 400 `{"error":"invalid client identity"}`；設定讀寫失敗回傳 500。只寫入請求中提供的欄位，其他欄位與金鑰原樣保留；不改變執行中的設定，重啟後生效。回應與 `GET` 相同。只修改版本不會切換上游入口，入口由 `upstreamEndpoint` 決定。
 
 ```http
 PUT /api/admin/config/client-identity
@@ -636,6 +636,8 @@ curl http://localhost:8080/api/admin/credentials \
       "hasProfileArn": true,
       "successCount": 150,
       "lastUsedAt": "2026-07-25T10:30:00Z",
+      "hasProxy": false,
+      "hasProxyPassword": false,
       "healthStatus": "healthy",
       "statusReason": "none",
       "throttleCount": 0
@@ -646,24 +648,27 @@ curl http://localhost:8080/api/admin/credentials \
 
 > **`failureCount` 是累計失敗數,`throttleCount` 是限流事件條數。** 兩者曾經錯位,導致被封禁的帳號顯示成「限流 1、失敗 0」。
 
-`statusReason` 記錄**最近一次失敗的原因**——`none` / `banned`(被上游停用)/ `quota` / `token_expired` / `throttled` / `refresh_denied`——答「為什麼不能用」。
+`statusReason` 是**帳號目前不可用的原因，或最近一次失敗的原因**——`none` / `banned`(被上游停用)/ `quota` / `token_expired` / `throttled` / `refresh_denied`。
 
-> **`banned` 會真正把帳號擋在池外**,其餘原因只影響展示。冷卻是計時器,到點自動回池;封禁是上游給的結論(原話為「帳號已鎖定,請聯絡客服驗證身分」),不隨時間解除。若只按計時器放行,冷卻一過帳號就重新入選、再失敗、再冷卻,循環燒真實請求,而 `available` 還把它算作可用——面板一邊掛著「封禁」、計數一邊說沒事,兩個數字互相矛盾。因此封禁帳號不被選中、不計入 `available`、`healthStatus` 報 `unhealthy`。它不會自癒(永遠等不到那次成功來清標籤),**唯一出口是面板的「重置」**(`POST /api/admin/credentials/{id}/reset`,會一併清掉該結論)。其餘原因仍在帳號下次成功時自動清空。該結論隨 `credentials.json` 落盤(`statusReason` 鍵)、重啟後還原——只活在記憶體裡的話,每次發版都會把它抹掉、帳號悄悄回池。**strike 計數與冷卻截止時刻仍不落盤**:那兩個是計時器,重啟從零開始無非早重試一次;結論不同,它決定帳號能不能進池。
-
-
-
-> **v0.21.0: IDE 新地址身分(預設)**
+> **以下帳號不會被選中，也不計入 `available`：**
+> - `banned`：上游已停用該帳號。結論隨 `credentials.json` 儲存，重啟後仍然有效，只能用「重設」解除。
+> - `quota`：額度耗盡。恢復時刻會儲存，在此之前帳號不可選，重啟也一樣。到點後自動恢復；如果帳號是在處理請求時因額度耗盡被停用的，還需要「重設」或重啟，或等到沒有其他帳號可選時自動重試。
+> - 連續兩次沒有明確原因的 `401` / `403`：停用，「重設」或重啟後恢復；沒有其他帳號可選時也會自動重試。
+> - 冷卻中：`429`、`5xx` 和網路錯誤按瞬時失敗退避重試，連續 3 次後冷卻 90 秒，到點自動恢復。這兩種失敗共用一個計數，成功一次就清零，也不儲存。
 >
-> - 官方 Kiro IDE 1.4.x 預設已改走新服務 `runtime` / `management.{region}.kiro.dev`,舊 `q.{region}.amazonaws.com` 在官方 IDE 裡只剩「端點覆蓋」預設。新增上游身分 `ide-runtime`(與官方 IDE 1.4.x 一致)並設為預設;`upstreamEndpoint` 現有三值:`ide`(舊 q 地址,僅兜底)、`ide-runtime`(預設)、`cli`(官方 CLI)。
-> - IDE 新地址:對話 `POST runtime/generateAssistantResponse`(JSON、不帶 `x-amz-target`,請求本文 `origin` 為 `AI_EDITOR`、帶 `rootConversationId`);模型清單 `GET management/List-Available-Models?origin=AI_EDITOR`(無本文,最多翻 10 頁);餘額 `GET management/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST`;網路搜尋 `POST runtime/mcp`(profileArn 走標頭 `x-amzn-kiro-profile-arn`)。UA 為 `aws-sdk-js/1.0.0 … api/kiroruntime#1.0.0 m/N KiroIDE-<版本>-<機器碼>-KAS/<agent 版本> acp-client/kiro-ide`,帶 `x-amzn-kiro-attempt: 1;max=3`;API Key 帳號帶 `tokentype: API_KEY`、IdC 帳號帶 `tokentype: SSO_OIDC`、Social 不帶。令牌刷新不變。
-> - 未顯式設定 `upstreamEndpoint` 的設定升級後自動走 `ide-runtime`。要保留舊 q 地址設 `"ide"`,要用官方 CLI 身分設 `"cli"`。
+> 「重設」對應 `POST /api/admin/credentials/{id}/reset`。其餘 `statusReason` 只用於顯示，帳號下次成功後清除。
+
+> **v0.21.0: IDE 新地址端點(預設)**
+>
+> - 上游舊地址 `q.{region}.amazonaws.com` 已停用,現在改走新服務 `runtime` / `management.{region}.kiro.dev`。`upstreamEndpoint` 現有三個取值:`ide`(舊 q 地址,僅作兜底)、`ide-runtime`(預設)、`cli`。令牌刷新不變。
+> - 未顯式設定 `upstreamEndpoint` 的設定升級後自動走 `ide-runtime`。要保留舊 q 地址設 `"ide"`,要用 CLI 端點設 `"cli"`。
 >
 > **v0.20.0: 用戶端身分**
 >
 > - 舊 IDE 用戶端版本已被上游停用，必須升級。預設 IDE 為 `1.7.25`、Node 為 `24.22.1`、對話 SDK 為 `1.0.44`；若 `config.json` 明確設定 `"kiroVersion": "0.11.107"`，請修改或刪除，否則仍被拒絕。
 > - Social / Builder ID 在啟動時離線補上預設 `profileArn`；企業 IAM Identity Center 缺失時呼叫 `ListAvailableProfiles`，一個直接使用、多個取第一個並告警、零個回報設定錯誤；結果寫回憑據，管理員也可手動設定。
 > - 上游版本不受支援：全域錯誤，不重試、不換帳號、不計帳號失敗，直接以協定原生格式回傳 400；記錄 error 日誌，面板顯示本次執行中最近一次的時間。`profileArn` 缺失、無效或查不到：只關乎目前帳號，不懲罰帳號、換下一個帳號再試，全池都不行才回傳 400；「查不到」的結論快取 10 分鐘、查詢網路失敗退避 30 秒，帳號被修改即失效；查詢遇到 401/403 先強制刷新令牌再查一次。
-> - 可選 CLI 身分端點，預設為 `ide`；`cli` 時對話、網路搜尋、模型清單和餘額都依官方 CLI 3.10.2 的方式走新服務（餘額為 `management.{region}.kiro.dev` 上的 `POST /?origin=KIRO_CLI&isEmailRequired=false`，請求本文帶 `profileArn`），請求標頭含 `x-amz-user-agent`、`x-amzn-kiro-attempt`；令牌刷新不變。已用真實帳號驗證對話、模型清單及餘額。
+> - 可選 CLI 端點，`upstreamEndpoint` 預設為 `ide`，可設為 `cli`；設為 `cli` 時對話、網路搜尋、模型清單和餘額都走新服務，令牌刷新不變。對話、模型清單和餘額已驗證可用。
 > - 管理面板可查詢官方最新 IDE / CLI 版本、凸顯落後版本並儲存身分設定，重啟後生效。介面同時回傳執行中的值和已儲存待重啟的值（`saved`、`restartRequired`），面板編輯已儲存的值、只送出改動過的欄位。只修改 IDE 版本號不會切換服務。
 >
 > **v0.19.0:串流重試、帳號狀態與用量記錄**
@@ -695,7 +700,7 @@ curl http://localhost:8080/api/admin/credentials \
 >   並列的獨立欄位,用戶端不認得時按預設忽略);Gemini 走 `parts[].thought: true` 的 part;
 >   Responses 走 `reasoning` 輸出項與 `response.reasoning_summary_text.delta` 事件。
 >   **只開啟而不切分是有害的** —— 思考內容會混進正文,所以兩側必須一起用。
-> - **這三個協定現在也帶工作階段識別**,同一場多輪對話在上游不再被當成一場場全新工作階段。
+> - **這三個協定現在也帶工作階段識別。**
 > - **Gemini 串流補上 SSE 保活**:上游首位元組慢時,中間的反代不會再把連線掐掉。
 > - **新增 CORS 層**:瀏覽器裡的跨來源用戶端現在可以直接呼叫協定端點。
 > - **新增 `KIRO_API_KEY` 環境變數**:用一個 Kiro API Key 即可起服務,掛載卷裡不必先準備
@@ -713,7 +718,7 @@ curl http://localhost:8080/api/admin/credentials \
 >   忘光、再拿使用者的請求去重新發現(前幾次會失敗)。現在重啟仍記得,**到點自動回池**,
 >   不必手動重設。恢復時刻優先取餘額介面的 `nextResetAt`。管理面「重設」會清掉該標記。
 > - **伺服器端內建搜尋 `web_search` 已真正實作**。只宣告這一個工具時,本服務會攔下請求、
->   呼叫上游 MCP 端點,並回傳 `server_tool_use` + `web_search_tool_result` 兩個內容區塊。
+>   呼叫上游 MCP 端點,並回傳 `server_tool_use` + `web_search_tool_result` 兩個內容區塊;`stream: true` 時以 SSE 事件流回傳(自 v0.23.3 起)。
 >   混著其它工具時不接管(那種請求由模型決定呼叫哪個)。搜尋失敗回傳空結果集而非 5xx。
 > **v0.14.0**:`tlsBackend` 可在設定裡切換(`native-tls` 預設 / `rustls`),改設定重啟即生效。
 > 走自簽 CA 代理時往往只有其中一個後端握得上手。取值非法時按預設處理並記 warn。
@@ -722,7 +727,7 @@ curl http://localhost:8080/api/admin/credentials \
 > (此前對中文低估約三倍),串流的輸入 token 此前**恆為 0**、現同樣走估算。
 > 模型列表新增 **`context_window`**,與 `max_tokens` 分開。
 > **v0.12.0:選號優先級與多檔位共存** —— `priority`(數字越小越優先)現在真正參與選號
-> (此前只是 `weight` 的別名);**匯入的帳號一律 999**,要更高請手工設定。池裡混著不同訂閱
+> (此前只是 `weight` 的別名);**沒寫 `priority` 的帳號一律 999**,要更高請在新增或匯入時寫明,或手工設定。池裡混著不同訂閱
 > 檔位時,`/v1/models` 回的是全池**並集**,本服務會自動跳過不支援該模型的帳號,全池都不
 > 支援才回 `400`。已知的「某帳號不支援某模型」會被記住(僅記憶體)。
 > **v0.11.0 起的工具契約變更:** `tools[].type` 被接收(服務端內建工具沒有 `input_schema`,
@@ -734,18 +739,12 @@ curl http://localhost:8080/api/admin/credentials \
 > 被介面收下但**不落庫**,`hasProxy` 恆為 `false`。現在:優先級 **憑證級 > 全域 > 直連**;
 > 憑證級填 `"direct"` 表示該帳號顯式直連。支援 `http://` / `https://` / `socks5://`。
 > 同一帳號的**資料面、權杖重新整理、餘額查詢、模型清單、背景續期一律走同一個出口**。
-> **v0.10.0 起,被判不可用的帳號一律不再自行回池。** 此前只有 `banned` 是這樣;額度耗盡(402)
-> 走 30 分鐘冷卻、連續兩次無明確失效訊號的 401/403 走 5 分鐘冷卻,到點都會自動回到輪轉裡。
-> 後果是一個**已被上游封禁**的帳號每 5 分鐘被重新拿去打一次、永不停止,一個額度耗盡的帳號
-> 每 30 分鐘去撞一次必然失敗的牆(一天 48 次)。現在這兩類與 `banned` 一樣停止使用。
-> 與 `banned` 的差別在於**持久性**:它們只置記憶體態,重啟或「重設」即復活;`banned` 則隨
-> `statusReason` 落盤。429 不在此列——它已改判為瞬時限流(退避重試,不罰帳號)。
 
-> **注意：** 帳號池是**每次請求**現選帳號，沒有「當前帳號」這種持久狀態，因此 `currentId` 恆為 `-1`、每一列的 `isCurrent` 恆為 `false`——兩個欄位都是為將來的黏著選號模式預留的，**請勿據此分支**。`priority` 即池內 `weight`（同一個值的兩種呈現）。`healthStatus` 取值為 `disabled` | `unhealthy` | `warning` | `healthy`。
+> **注意：** `priority` 模式會持續使用同一個帳號，`isCurrent` 標出目前正在使用的那個；服務剛啟動、還沒有處理請求時，或在 `balanced` 模式下，它不代表目前帳號。頂層的 `currentId` 固定為 `-1`，請勿使用。`priority`（數字越小越優先）與 `weight`（`balanced` 模式下的權重）互不影響。`healthStatus` 取值為 `disabled`（管理員停用，或執行期間因額度耗盡、鑑權失敗被停用）| `unhealthy`（冷卻中、被上游停用，或額度耗盡且未到恢復時刻）| `warning` | `healthy`。
 
 ### POST /api/admin/credentials
 
-新增、修改及批次匯入可選 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批次匯入時巢狀 `credentials` 優先於外層，未知 `provider` 會被忽略。帳號級 `endpoint`（`ide` / `cli`）僅支援憑據檔案，覆蓋全域端點；這些管理介面不接收該欄位。帳號清單的 `hasProfileArn` 只顯示是否存在，不洩露 ARN。
+新增、修改及批次匯入可選 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批次匯入時巢狀 `credentials` 優先於外層，未知 `provider` 會被忽略。帳號級 `endpoint`（`ide-runtime` / `ide` / `cli`）僅支援憑據檔案，覆蓋全域端點；這些管理介面不接收該欄位。帳號清單的 `hasProfileArn` 只顯示是否存在，不洩露 ARN。
 
 新增一條憑證入池並落盤。
 
@@ -766,14 +765,31 @@ curl -X POST http://localhost:8080/api/admin/credentials \
 
 **給了 `kiroApiKey` 就按 API Key 處理,不看 `authMethod` 寫了什麼** —— 顯式宣告 `idc` 卻帶著 key 會掉進「必填 clientId/clientSecret」的校驗,把一個本來完整的憑證判成缺欄位。
 
-反過來,**宣告了 `authMethod: api_key` 卻沒給 `kiroApiKey`** 的憑證配置自相矛盾:它取不到 bearer,又被判定為 API Key 憑證(故不刷新),留在池裡只會在跨帳號重試裡反覆空轉。此類憑證**載入時即被停用**,且**「重置」拒絕救活它** —— 重置只清 strike/冷卻/結論,改不了配置本身。出路是改對配置再重啟。
+反過來,**宣告了 `authMethod: api_key` 卻沒給 `kiroApiKey`** 的憑證配置自相矛盾:它取不到 bearer,又被判定為 API Key 憑證(故不刷新),留在池裡只會在跨帳號重試裡反覆空轉。此類憑證**載入時即被停用**,且**「重設」拒絕救活它** —— 重設只清 strike/冷卻/結論,改不了配置本身。出路是改對配置再重啟。
 
+帳號已在池裡時（同一個 `refreshToken` 或 `kiroApiKey`）回傳 `200` 且 `duplicate: true`，`credentialId` 為既有帳號，提交的內容**不會**儲存。`priority` 預設 `999`，`weight` 預設 `1`，兩者互不折算。
 
 ### PUT /api/admin/credentials/{id}
 
-新增、修改及批次匯入可選 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批次匯入時巢狀 `credentials` 優先於外層，未知 `provider` 會被忽略。帳號級 `endpoint`（`ide` / `cli`）僅支援憑據檔案，覆蓋全域端點；這些管理介面不接收該欄位。帳號清單的 `hasProfileArn` 只顯示是否存在，不洩露 ARN。
+新增、修改及批次匯入可選 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批次匯入時巢狀 `credentials` 優先於外層，未知 `provider` 會被忽略。帳號級 `endpoint`（`ide-runtime` / `ide` / `cli`）僅支援憑據檔案，覆蓋全域端點；這些管理介面不接收該欄位。帳號清單的 `hasProfileArn` 只顯示是否存在，不洩露 ARN。
 
 更新既有憑證。
+
+**修改代理**：`proxyUrl`、`proxyUsername`、`proxyPassword` 各自可選，不傳表示不改（自 v0.23.2 起生效，此前本端點會忽略這三項）。
+
+- `proxyUrl`：支援 `http://`、`https://`、`socks4://`、`socks4a://`、`socks5://`、`socks5h://`。寫成 `主機:連接埠` 時按 `http://` 處理；位址裡內嵌的 `使用者名稱:密碼@` 會拆到另外兩個欄位。空字串表示清除帳號級代理、改用全域代理，`"direct"` 表示不走代理，這兩種情況都會一併清除使用者名稱和密碼。
+- `proxyUsername`：空字串表示代理無需認證，密碼一併清除。`proxyPassword`：空字串只清除密碼。
+- `"direct"` 同時忽略 `HTTPS_PROXY` 等環境變數裡的代理。SOCKS4 代理不支援使用者名稱和密碼，換成 SOCKS4 位址時原有的使用者名稱和密碼會一併清除。
+- 位址無法使用，或給的使用者名稱、密碼用不上（沒有代理位址，或代理是 SOCKS4），回傳 `400`，整條請求不生效。`POST /api/admin/credentials` 的校驗相同。
+
+儲存後新請求立即走新代理，進行中的請求不受影響。`GET /api/admin/credentials` 回傳 `proxyUrl` 和 `proxyUsername`（沒單獨設定時省略），以及 `hasProxyPassword`；密碼不會回傳。舊版本存下的位址若不是受支援的格式，`proxyUrl` 回傳 `unrecognized`，不回顯原文。
+
+```bash
+curl -X PUT http://localhost:8080/api/admin/credentials/12345 \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-你的管理金鑰" \
+  -d '{"proxyUrl": "socks5://127.0.0.1:1080"}'
+```
 
 ### DELETE /api/admin/credentials/{id}
 
@@ -787,7 +803,7 @@ curl -X DELETE http://localhost:8080/api/admin/credentials/12345 \
 
 ### POST /api/admin/credentials/{id}/disabled
 
-手動啟停帳號。
+手動啟停帳號。立即生效並寫入 `credentials.json`，重啟後保持不變。
 
 **請求體：**
 ```json
@@ -801,7 +817,7 @@ curl -X DELETE http://localhost:8080/api/admin/credentials/12345 \
 
 ### POST /api/admin/credentials/{id}/priority
 
-設定帳號優先級——優先級**就是**池內 `weight`（`balanced` 模式下越大分到的流量越多），小於 1 會被鉗到 1。
+設定帳號的選號優先級：**數字越小越優先**，預設 `999`，負數按 `0` 處理，在 `priority` 模式下生效。它與權重 `weight`（`balanced` 模式下越大分到的流量越多）互不影響。
 
 請求體只有 `{"priority": <整數>}`，`priority` **必填**（缺了回 `422`）；本端點**沒有**獨立的 `weight` 欄位，多餘的鍵會被靜默忽略。要顯式設定權重請改用 `PUT /api/admin/credentials/{id}` 傳 `{"weight": N}`。
 
@@ -815,11 +831,11 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/priority \
 
 ### POST /api/admin/credentials/{id}/reset
 
-清失敗計數 / 冷卻。
+清除冷卻與連續失敗計數（累計的 `failureCount` 不變），並解除因額度耗盡、原因不明的 `401`/`403` 或被上游停用造成的停用。不會啟用管理員停用或憑證失效而永久停用的帳號。
 
 ### POST /api/admin/credentials/batch-import
 
-新增、修改及批次匯入可選 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批次匯入時巢狀 `credentials` 優先於外層，未知 `provider` 會被忽略。帳號級 `endpoint`（`ide` / `cli`）僅支援憑據檔案，覆蓋全域端點；這些管理介面不接收該欄位。帳號清單的 `hasProfileArn` 只顯示是否存在，不洩露 ARN。
+新增、修改及批次匯入可選 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批次匯入時巢狀 `credentials` 優先於外層，未知 `provider` 會被忽略。帳號級 `endpoint`（`ide-runtime` / `ide` / `cli`）僅支援憑據檔案，覆蓋全域端點；這些管理介面不接收該欄位。帳號清單的 `hasProfileArn` 只顯示是否存在，不洩露 ARN。
 
 批次匯入憑證。請求體必須是 `{"data": …}` 這層外殼（直接 POST 裸陣列會被拒為 `422`）；`data` 本身可以是陣列、KAM `{accounts}` 物件或單物件。逐條規整 / 校驗 / 落盤，回傳逐項結果與計數。
 
@@ -831,7 +847,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/batch-import \
   -d '{"data": [{"refreshToken": "RT-1", "email": "a@x.io"}]}'
 ```
 
-逐條實際被讀取的欄位只有：`refreshToken`（**必填**，也可放在巢狀的 `credentials` 裡）、`clientId`、`clientSecret`、`region` / `authRegion` / `apiRegion`、`email`、`nickname`、`machineId`、`priority`。其餘鍵（含 `authMethod`、`accessToken`、`expiresAt`）都會被靜默忽略——登入方式由有無 `clientId` + `clientSecret` 推斷，access token 與到期時間由首次自動刷新補齊。
+逐條實際被讀取的欄位只有：`refreshToken`（**必填**，也可放在巢狀的 `credentials` 裡）、`clientId`、`clientSecret`、`region` / `authRegion` / `apiRegion`、`email`、`nickname`、`machineId`、`provider`、`profileArn`、`priority`（數字越小越優先，預設 `999`）、`weight`（預設 `1`）。其餘鍵（含 `authMethod`、`accessToken`、`expiresAt`）都會被靜默忽略——登入方式由有無 `clientId` + `clientSecret` 推斷，access token 與到期時間由首次自動刷新補齊。
 
 **回應：**
 ```json
@@ -873,7 +889,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/models/refresh \
 |--------|------|--------|
 | 200 | 拉取成功 | `{"success":true,"id":"…","count":N}` |
 | 404 | 池中沒有這個 id | `{"error":"account not found","id":"…"}` |
-| 502 | 上游拉取失敗 | `{"success":false,"id":"…","error":"models upstream HTTP 403: …"}`。**每個上游請求都帶 `Connection: close`、且客戶端不複用連線**:本中轉每個請求攜帶**不同帳號**的令牌,user-agent 裡的 machineId 也隨帳號變化,複用連線會讓同一條 TCP/TLS 上依次出現數十個不同身分 —— 真實客戶端不可能如此。瞬態失敗換帳號前指數退避 200ms→2s + 抖動;帳號級失敗不退避上游連線鎖 **HTTP/1.1**(真實客戶端不主動升 h2;且 `Connection: close` 是 1.1 的標頭,h2 明確禁止它),TLS 後端預設 **native-tls(OpenSSL)** 以貼合真實客戶端的 ClientHello 指紋 —— 該指紋在任何 HTTP 內容發出**之前**就暴露。 |
+| 502 | 上游拉取失敗 | `{"success":false,"id":"…","error":"models upstream HTTP 403: …"}`。上游連線不複用（`Connection: close`），固定使用 HTTP/1.1，TLS 後端預設 native-tls（可用 `tlsBackend` 切換）。瞬態失敗換帳號前指數退避 200ms→2s + 抖動；帳號級失敗不退避，直接換下一個帳號。 |
 
 > **注意：** 本端點**不跳過已停用的帳號**——`disabled: true` 的帳號一樣會被實拉（只有下面的批次版本才會跳過停用帳號）。`502` 的 `error` 直接透出上游的狀態碼與短說明（如 `HTTP 403: Your User ID ... suspended`），便於面板顯示真因；同一條真因另會以 WARN 進日誌緩衝。回應**絕不含**任何 token。
 
@@ -881,7 +897,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/models/refresh \
 
 **按訂閱檔位**批次刷新模型快取。不是「刷全池」：不同檔位服務不同模型（KIRO FREE 約 9 個、KIRO PRO+ 約 18 個），但同一檔位的帳號結果相同，故每個**已快取到檔位**的帳號群只挑**一個代表**去實拉，並集自然涵蓋全檔位。
 
-檔位還沒快取的帳號（例如冷啟動時餘額快取尚空）走**有界發現**：每刷成功一個就看並集有沒有變大，連續 3 次不再增長、或累計成功達 12 個、或未知帳號試完即停——避免冷啟動把上千帳號串行打一遍。已停用的帳號全程跳過。
+檔位還沒快取的帳號（例如冷啟動時餘額快取尚空）走**有界發現**：每刷成功一個就看並集有沒有變大，連續 3 次不再增長、或累計成功達 12 個、或未知帳號試完即停——避免冷啟動把所有帳號串行打一遍。已停用的帳號全程跳過。
 
 **無請求體、無查詢參數。**
 
@@ -916,7 +932,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/models/refresh \
 
 - `POST /api/admin/login/builderid/start` → `POST /api/admin/login/builderid/poll` —— AWS Builder ID 裝置碼流；poll 回傳 `{success,completed,status,interval?,credentialId?,email?}`，成功即落庫。
 - `POST /api/admin/login/iam-sso/start` → `POST /api/admin/login/iam-sso/complete` —— IAM Identity Center（SSO）流：start 回傳 `{sessionId,authorizeUrl}`；complete 消費回呼 URL（校驗 `state`）後落庫。
-- `POST /api/admin/login/sso-token` —— 批次匯入原始 bearer / SSO token（每行一個）；回傳 `{added,failed:[{lineIndex,error}]}`。
+- `POST /api/admin/login/sso-token` —— 批次匯入原始 bearer / SSO token（每行一個）；回傳 `{added,duplicate,failed:[{lineIndex,error}]}`。
 
 ### API 金鑰管理
 
@@ -932,7 +948,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/models/refresh \
 
 - `GET /api/admin/credentials/{id}/usage/records` —— 單帳號分頁用量記錄。
 - `GET /api/admin/credentials/{id}/failure-logs` —— 近期 401/403 失敗事件（欄位與下方 `…/throttle-logs` 逐字相同，差異見該小節末）。
-- `GET /api/admin/credentials/{id}/balance` —— 帳號餘額（5 分鐘快取）。
+- `GET /api/admin/credentials/{id}/balance` —— 帳號餘額（5 分鐘快取）。`quotaExhausted` 表示帳號此刻是否因額度耗盡不可選；手動「重設」後它會變為 `false`，`remaining` 仍可能是快取裡的 `0`。
 - `GET /api/admin/usage/daily` —— 每日用量彙總（跨全部帳號，按日期降序的陣列）。
 - `GET /api/admin/rpm` —— 即時 RPM 快照。
 
@@ -977,7 +993,7 @@ curl http://localhost:8080/api/admin/credentials/12345/usage/today \
 
 ### GET /api/admin/credentials/{id}/throttle-logs
 
-單帳號近期**限流（429）事件**分頁列表，降序。查詢參數見上方[分頁約定](#pagination)。
+單帳號近期**限流事件**分頁列表，降序：上游回傳的 `429`，以及判為額度耗盡的事件。查詢參數見上方[分頁約定](#pagination)。
 
 **請求：**
 ```bash
@@ -1004,7 +1020,7 @@ curl "http://localhost:8080/api/admin/credentials/12345/throttle-logs?page=1&pag
 }
 ```
 
-`statusCode` 在本端點是**寫死的常數 `429`**（限流事件按定義就是 429，不反映上游回的其它碼）。`responseBody` 為上游回應體，按**字元**截斷到 200 字。`createdAt` 為 RFC3339 UTC、秒精度、`Z` 結尾。
+`statusCode` 在本端點是**寫死的常數 `429`**（寫入時固定填入，不是上游原樣的狀態碼；額度耗盡事件也記為 `429`）。`responseBody` 為上游回應體，按**字元**截斷到 200 字。`createdAt` 為 RFC3339 UTC、秒精度、`Z` 結尾。
 
 `GET /api/admin/credentials/{id}/failure-logs` 的請求與回應**欄位逐字相同**，差別在資料來源與兩個取值：那邊記的是 401/403 鑑權失敗，`statusCode` 是上游真實回的碼（不是常數），`responseBody` 截到 **2000** 字而非 200。
 
@@ -1154,7 +1170,7 @@ curl http://localhost:8080/api/admin/credits/global \
 - `GET /api/admin/models` —— 帶 `display_name` / `type` / `max_tokens` 的模型列表，**同樣是 snake_case**。內容是各帳號上游 `ListAvailableModels` 的**動態並集**（快取命中即用；並集為空時回落到 21 條的靜態目錄，並在背景惰性回填，回填是單飛 + 有界 + 60 秒冷卻的）。**與協議端點的 `/models` 同源但取捨不同**：協議側一律直接用那份 21 條靜態目錄（模型發現要穩定可預期，不隨快取冷熱變動、也不為一次 `/models` 去打上游），本端點則**優先**回上游並集——那才反映各帳號檔位的真實可用性，靜態目錄只是它的回落項。
 - `GET /api/admin/config/load-balancing` · `PUT …` —— 執行期讀取 / 切換負載平衡模式（`priority` / `balanced`），落盤 `config.json`。
 - `GET /api/admin/config/auth-keys` · `PUT …` —— 執行期讀取（去敏）/ 輪換 `apiKey` 與 `adminApiKey`；即時生效（無需重啟）。
-- `GET /api/admin/server-info` —— `{masterApiKey,version,kiroVersion,rustVersion,…}` 外加執行期指標（`serverTime`、`serverTimeUnix`、`os`、`memoryUsedBytes`、`memoryTotalBytes`、`cpuPercent`、`runMode`、`pid`、`uptimeSecs`）；`masterApiKey` 為所設定 `apiKey` 的**完整明文**（未設定則 `null`），此處**不去敏**——前端在瀏覽器自行去敏顯示、「複製」按鈕取完整值；要去敏形式請用 `GET /api/admin/config/auth-keys`。`version` 為 kiro2api 版本，`kiroVersion` 為偽裝上游 UA 版本。
+- `GET /api/admin/server-info` —— `{masterApiKey,version,kiroVersion,rustVersion,…}` 外加執行期指標（`serverTime`、`serverTimeUnix`、`os`、`memoryUsedBytes`、`memoryTotalBytes`、`cpuPercent`、`runMode`、`pid`、`uptimeSecs`）；`masterApiKey` 為所設定 `apiKey` 的**完整明文**（未設定則 `null`），此處**不去敏**——前端在瀏覽器自行去敏顯示、「複製」按鈕取完整值；要去敏形式請用 `GET /api/admin/config/auth-keys`。`version` 為 kiro2api 版本，`kiroVersion` 為目前使用的 Kiro IDE 版本號。
 
 ### 即時日誌
 
@@ -1283,7 +1299,7 @@ curl -X POST http://localhost:8080/admin/api/accounts/12345/disable \
 
 未知 id → `404`，體為 `{"error":"account not found","id":"12345"}`（與新端點同一個 404 體）。
 
-> **注意：** 兩支端點（含新版的 `…/disabled`）**自己都只改記憶體、不觸發落盤**。但 `disabled` 這個旗標本身**是會被序列化進 `credentials.json` 的**，而任何一次整池快照落盤——憑證的新增 / 更新 / 刪除、設優先級、以及中轉途中的令牌自動刷新寫回——都會**順帶**把當下記憶體裡的停用狀態一併寫進檔案。所以「重啟後會不會復位」取決於這中間有沒有發生過那樣一次落盤，兩種結果都可能出現，別把任一種當成穩定契約。另外 `PUT /api/admin/credentials/{id}` 的請求體**沒有** `disabled` 欄位，無法用它顯式設定停用。
+> **注意：** 兩支端點（含新版的 `…/disabled`）都會立即生效並寫入 `credentials.json`，重啟後保持不變。`PUT /api/admin/credentials/{id}` 的請求體**沒有** `disabled` 欄位，無法用它設定停用。
 
 ## 使用者 API（`/user` · `/api/user/*`）
 
@@ -1378,7 +1394,7 @@ curl http://localhost:8080/health
 
 **回應：**
 ```json
-{"service":"kiro2api","status":"ok","version":"0.21.0"}
+{"service":"kiro2api","status":"ok","version":"0.23.3"}
 ```
 
 ### GET /v1/ping
@@ -1400,7 +1416,7 @@ curl http://localhost:8080/v1/ping
 | 狀態碼 | 說明 |
 |--------|------|
 | 200 | 成功 |
-| 400 | 參數錯誤；模型名在本地未對映到內部模型（訊息為「無法識別的模型名: …」，**不帶** `INVALID_MODEL_ID`）；或上游判定該模型對當前帳號檔位不可用（上游 reason 為 `INVALID_MODEL_ID`，回給客戶端的訊息以 `Invalid model '<m>': not available for the current account.` 開頭）；③**請求體超過上游長度上限**——上游 reason 碼 `CONTENT_LENGTH_EXCEEDS_THRESHOLD`,訊息為「Input is too long…」並說明該錯誤不會自癒(客戶端每輪重發完整歷史,下一輪只會更長),需縮短上下文或新開工作階段。**此類同樣不重試、不誤傷帳號**(v0.7.12 前被誤判為瞬時錯誤,會跨帳號重試並給每個帳號記一次失敗)；④**訊息裡有工具呼叫卻沒有工具定義**——上游 reason 碼 `TOOL_CONFIG_MISSING`。正常情況下不該出現:中樞會從對話歷史把呼叫過的工具名補成最小規格再發出,這一檔是兜底,同樣不重試、不誤傷帳號  ⑤**上游版本不受支援**：全域設定錯誤，不重試、不換帳號、不計帳號失敗，以協定原生格式回傳。⑥**`profileArn` 缺失、無效或查不到**：只關乎目前帳號，不懲罰帳號，先換下一個帳號再試，全池都不行才以 400 回傳說明。 |
+| 400 | 參數錯誤；模型名在本地未對映到內部模型（訊息為「無法識別的模型名: …」，**不帶** `INVALID_MODEL_ID`）；或上游判定該模型對當前帳號檔位不可用（上游 reason 為 `INVALID_MODEL_ID`，回給客戶端的訊息以 ``Model `<m>` is not available on any account in the pool.`` 開頭），此時會先換帳號，全部帳號都不支援才回傳；③**請求體超過上游長度上限**——上游 reason 碼 `CONTENT_LENGTH_EXCEEDS_THRESHOLD`,訊息為「Input is too long…」並說明該錯誤不會自癒(客戶端每輪重發完整歷史,下一輪只會更長),需縮短上下文或新開工作階段。**此類不重試、不誤傷帳號**(v0.7.12 前被誤判為瞬時錯誤,會跨帳號重試並給每個帳號記一次失敗)；④**訊息裡有工具呼叫卻沒有工具定義**——上游 reason 碼 `TOOL_CONFIG_MISSING`。正常情況下不該出現:中樞會從對話歷史把呼叫過的工具名補成最小規格再發出,這一檔是兜底,同樣不重試、不誤傷帳號  ⑤**上游版本不受支援**：全域設定錯誤，不重試、不換帳號、不計帳號失敗，以協定原生格式回傳。⑥**`profileArn` 缺失、無效或查不到**：只關乎目前帳號，不懲罰帳號，先換下一個帳號再試，全池都不行才以 400 回傳說明。 |
 | 401 | 未認證（驗證閘已收口時：金鑰缺失、無效、已停用或已過期。協議閘的收口條件是設了 `apiKey` **或**已建立任何一條 API-KEY） |
 | 402 | API-KEY 消費已達上限，體為 `{"type":"error","error":{"type":"billing_error","message":"api key spending limit exceeded"}}`。判定含在途預留（USD 單位 `1.0`／credits 單位約 `1.39`），故**剩餘額度不足一次預留時就開始拒**，並非真的花到滿 |
 | 403 | 禁止 |
@@ -1438,7 +1454,7 @@ Gemini 形狀：
 
 ## 速率限制
 
-每帳號可設每分鐘請求上限（`MAX_RPM_PER_CREDENTIAL`，`0` = 無限）。超過上限的帳號會被納入冷卻，若當下無其他可用帳號則回傳 `503`：
+每帳號可設每分鐘請求上限（`MAX_RPM_PER_CREDENTIAL`，`0` = 無限）。超過上限的帳號暫時不參與選號，若當下無其他可用帳號則回傳 `503`：
 
 ```json
 {
@@ -1452,14 +1468,14 @@ Gemini 形狀：
 
 （訊息字面量就是小寫的 `no available upstream account`。OpenAI / Responses 形狀為 `{"error":{"message":"no available upstream account","type":"overloaded_error","code":null}}`；Gemini 形狀為 `{"error":{"code":503,"message":"no available upstream account","status":"UNAVAILABLE"}}`。）
 
-多帳號輪詢（`priority` 等權 / `balanced` 加權）搭配分級冷卻，會自動繞開被限流的帳號。
+多帳號調度（`priority` 持續使用目前帳號 / `balanced` 加權輪詢）搭配失敗冷卻，會自動繞開冷卻中的帳號。
 
 ## 最佳實踐
 
 1. **「先列再用」可以，但別把 `/models` 當白名單**：協議端點的 `/models` 現在回的是完整的 21 條目錄、三個協議一致，且每個 id 本地都認得，照著列出的 id 呼叫不會撞上「無法識別的模型名」。但它是寫死的目錄、**不依帳號訂閱檔位過濾**，上游仍可能判定該模型對當前帳號不可用而回 `400`（`INVALID_MODEL_ID`），請務必處理 `400`；要看帳號實際授權的動態並集請用 `GET /api/admin/models`。
-2. **實現重試邏輯**：對於 5xx 錯誤實現指數退避重試；服務內部已對可自愈的失敗（配額 / 風控 / 限流）做分級冷卻與跨帳號重試，確定性錯誤（如 `INVALID_MODEL_ID`）不會瞎重試。
+2. **實現重試邏輯**：對於 5xx 錯誤實現指數退避重試；服務內部遇到 `429`、`5xx` 或網路錯誤時，會退避後換帳號重試，一次請求最多嘗試 3 個帳號；請求本身有錯不重試。
 3. **監控使用統計**：定期檢查 `/api/admin/usage/daily` 與各帳號 `/balance`（5 分鐘快取）了解服務狀態。
-4. **多帳號提升可用性**：在池中放入多條 Kiro 憑證，令牌到期會自動內存刷新並原子落盤，端點在 Kiro / CodeWhisperer / AmazonQ 間按序回退。
+4. **多帳號提升可用性**：在池中放入多條 Kiro 憑證，令牌到期會自動內存刷新並原子落盤，失敗時會換帳號重試。
 5. **使用流式輸出**：對於長回應，使用 `stream: true` 改善使用者體驗（四種協議均支援）。
 
 ---

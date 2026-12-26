@@ -2,18 +2,23 @@
  *
  *   node --test admin-ui-v2/tests/
  *
- * 每个用例都钉住一个真实修过的线上/可见故障,拿掉对应修复就会挂:
+ * 下列可见故障都修过,各有用例钉住:
  *   ① api.js:登录被拒绝(403)被当成"管理员密钥无效",把人踢出后台;
  *   ② 账号页:每行 RPM 恒为 0(列表接口根本不返回这个字段);
  *   ③ 账号页:自动查询期间点「查询信息」静默无响应;
  *   ③b 账号页:自动查询期间重载列表(导入/删号/刷新),在飞那轮既不作废也不重启,
- *       继续照旧快照跑完 —— 新导入的账号永远查不到「剩余」;
+ *       继续照旧快照跑完 —— 新导入的账号查不到「剩余」;
  *   ③c 账号页:离开再进来会开出并发的第二轮余额扇出(扇出必须严格串行);
- *   ④ 账号页:失败/限流日志的"详情"列永远是「—」;
+ *   ④ 账号页:失败/限流日志的"详情"列显示成「—」;
  *   ⑤ 账号页:清空昵称提示"已保存",实际后端根本没改;
+ *   ⑤b 账号页:编辑框看不到账号当前的代理,也没法清除;
+ *   ⑤c 账号页:新增一个已存在的账号,什么都没改却提示"已保存";
+ *   ⑤d 账号页:额度耗尽的账号重启后,「重置」按钮是灰的;
+ *   ⑤e 账号页:用量弹窗写死中文;
  *   ⑥ API 管理:编辑保存失败也弹"API 密钥已保存";
  *   ⑦ 仪表盘 / 使用统计:统计接口挂了却印出 0.0000、$0.0000 冒充真实零流量;
- *   ⑧ 模型测试:只有主 API Key 时,发完第一条消息密钥下拉框被永久禁用。
+ *   ⑧ 模型测试:只有主 API Key 时,发完第一条消息密钥下拉框被锁死;
+ *   ⑨ 设置页:Gemini 接入示例照抄会 404(地址带了 /v1beta,又没指定接口版本)。
  *
  * 分区文件是浏览器里的 IIFE,这里用 `new Function` 把它们注入一套**迷你 DOM**。
  * 迷你 DOM 只实现被测路径用得上的那部分(树 / class / 属性 / dataset / 事件),
@@ -201,6 +206,7 @@ function createDom() {
     return el;
   }
 
+  const docListeners = {};
   const document = {
     head: makeEl('head'),
     body: makeEl('body'),
@@ -211,7 +217,8 @@ function createDom() {
     getElementById: (id) => byId.get(id) || null,
     querySelector: (sel) => findFirst(document.body, sel),
     querySelectorAll: (sel) => findAll(document.body, sel),
-    addEventListener() {},
+    addEventListener: (type, fn) => { (docListeners[type] = docListeners[type] || []).push(fn); },
+    dispatch: (type) => { (docListeners[type] || []).forEach((fn) => fn({ target: document })); },
     removeEventListener() {}
   };
 
@@ -243,8 +250,8 @@ function apiError(status, message) {
 
 /* 假 K.api:记录每次调用、可按路径延迟/抛错;toast 全部留痕供断言。
  * 另外单独跟踪**余额请求**的同时在飞条数并留下峰值 maxInFlight —— 余额扇出必须
- * 严格串行,这个峰值是唯一能证明它没并发的观测点(列表/日用量之类的一次性请求
- * 不属于扇出,不计入)。 */
+ * 严格串行,用例靠这个峰值断言它没有并发(列表/日用量之类的一次性请求不属于扇出,
+ * 不计入)。 */
 function makeApi(handler, opts) {
   opts = opts || {};
   const stats = { calls: [], puts: [], posts: [], toasts: [], inFlight: 0, maxInFlight: 0 };
@@ -288,7 +295,7 @@ function loadSection(file, ctx) {
     'window', 'document', 'setInterval', 'clearInterval', 'fetch', 'localStorage', 'navigator',
     src
   );
-  fn(ctx.window, ctx.document, () => 0, () => {}, ctx.fetch, ctx.localStorage, ctx.navigator || {});
+  fn(ctx.window, ctx.document, () => 1, () => {}, ctx.fetch, ctx.localStorage, ctx.navigator || {});
 }
 
 function boot(file, sectionId, handler, opts) {
@@ -413,7 +420,7 @@ test('accounts: 每行 RPM 来自 /rpm 快照,而不是列表里根本不存在�
 });
 
 test('accounts: 自动查询期间点「查询信息」要真的顶掉它,而不是静默无视', async () => {
-  // 余额请求放慢,保证点击时自动那一轮还在跑(生产是上千个账号、好几分钟)。
+  // 余额请求放慢,保证点击时自动那一轮还在跑。
   const { api, dom, sections } = bootAccounts(accountsHandler(), {
     delay: (p) => (p.endsWith('/balance') ? 30 : 0)
   });
@@ -426,8 +433,7 @@ test('accounts: 自动查询期间点「查询信息」要真的顶掉它,而不
   assert.ok(btn, '工具栏里应当有「查询信息」按钮');
   fire(btn, 'click');
 
-  // 修复前:queryAllInfo 开头 `if (queryingInfo) return;` —— 按钮不禁用、不提示、
-  // 什么都不发生,用户只会以为按钮坏了。
+  // queryAllInfo 不能因为 queryingInfo 就静默返回:那样按钮不禁用、也没有提示。
   assert.equal(btn.disabled, true, '点击后按钮没有任何反馈(看起来像坏了)');
 
   // 手动这一轮跑完会弹一条汇总提示(自动那轮 toast=false,不会弹)。
@@ -437,12 +443,9 @@ test('accounts: 自动查询期间点「查询信息」要真的顶掉它,而不
 });
 
 test('accounts: 列表重载要顶掉在飞的余额扇出(新导入的账号必须查得到「剩余」)', async () => {
-  // 场景 = 生产上最常见的那一步:池子很大、进页面的自动查询要跑好几分钟,运维在这
-  // 期间做了一次批量导入/删号(或者只是点了「刷新」),列表换了一批账号。
-  //
-  // 修复前 autoQueryBalances 开头是 `if (queryingInfo) return;`(而且在 ++token
-  // 之前),重载既不作废也不重启在飞的那一轮 —— 它继续照着**重载前**的快照往下走:
-  // 新导入的账号一个都查不到、「剩余」永远是未设置,刚删掉的账号还在被请求余额。
+  // 场景:自动查询尚未结束时,列表因导入、删除或刷新发生变化。重载必须作废在飞的那一轮
+  // 并按新列表重开;否则它会照着**重载前**的快照往下走,新账号查不到,已删的账号还在被
+  // 请求余额。
   let roster = [1, 2, 3, 4, 5, 6, 7, 8];
   const { api, dom, sections } = bootAccounts((p) => {
     if (p === '/credentials') {
@@ -465,7 +468,7 @@ test('accounts: 列表重载要顶掉在飞的余额扇出(新导入的账号必
   assert.ok(reloadBtn, '工具栏里应当有「刷新」按钮');
   fire(reloadBtn, 'click');
 
-  // ① 新账号必须真的被查一遍(修复前:这两发请求一辈子不会出现)。
+  // ① 新账号必须真的被查一遍。
   assert.ok(
     await waitFor(() => {
       const after = balancePaths();
@@ -495,10 +498,8 @@ test('accounts: 列表重载要顶掉在飞的余额扇出(新导入的账号必
 });
 
 test('accounts: 离开再进来不能开出并发的第二轮扇出', async () => {
-  // 上一条修好"重载要顶掉在飞那轮"之后,自动查询改成了"等在飞那轮收工再开新一轮"。
-  // 这就要求 queryingInfo 必须诚实:onHide 若照旧顺手把它清零,手上那一发请求还没
-  // 落地就会被放行,第二轮当场开跑 —— 两轮同时打上游,正是扇出注释里那条"绝不成批
-  // 爆发"的硬约束不许发生的事。
+  // 自动查询要等在飞那轮收工才开新一轮,这依赖 queryingInfo 如实反映"还有一轮在跑":
+  // onHide 若顺手把它清零,手上那一发请求还没落地第二轮就会开跑,违反扇出的串行约束。
   const { api, sections } = bootAccounts(accountsHandler(), {
     delay: (p) => (p.endsWith('/balance') ? 40 : 0)
   });
@@ -658,6 +659,395 @@ test('accounts: localStorage 不可用时 IAM SSO 弹窗仍可正常打开和提
   assert.equal(posted[0].startUrl, 'https://d-0000000002.awsapps.com/start');
 });
 
+// 打开第一行账号的编辑框,返回代理相关的输入框和保存按钮。
+async function openEdit(dom) {
+  const btn = () => dom.document.querySelectorAll('.account-row [data-i18n-title="common.edit"]')[0];
+  assert.ok(await waitFor(() => !!btn()), '账号行应当已经渲染');
+  fire(btn(), 'click');
+  const input = (id) => dom.document.getElementById(id);
+  return {
+    url: input('accProxyUrl'), user: input('accProxyUser'), pass: input('accProxyPass'),
+    save: dom.document.querySelectorAll('.modal-footer button').filter((b) => b.textContent === 'common.save')[0]
+  };
+}
+function proxyHandler(onPut, username = 'u1') {
+  const base = accountsHandler();
+  return (p, method, body) => {
+    if (p === '/credentials') {
+      return { credentials: [{
+        id: 1, nickname: 'acct-1', email: 'a@x.com', disabled: false,
+        hasProxy: true, proxyUrl: 'http://p.example:8080', proxyUsername: username, hasProxyPassword: true
+      }] };
+    }
+    if (method === 'PUT' && onPut) return onPut();
+    return base(p, method, body);
+  };
+}
+
+test('accounts: 编辑框回填当前代理,密码只提示已配置;没改就不提交', async () => {
+  const { api, dom, sections } = bootAccounts(proxyHandler());
+  sections.accounts.onShow();
+  const f = await openEdit(dom);
+  assert.equal(f.url.value, 'http://p.example:8080');
+  assert.equal(f.user.value, 'u1');
+  assert.equal(f.pass.value || '', '');
+  assert.equal(f.pass.getAttribute('placeholder'), 'edit.profileArnConfigured');
+  // 浏览器自动填充会把后台登录密码塞进来,跟着一起存下。
+  assert.equal(f.pass.getAttribute('autocomplete'), 'new-password');
+  fire(f.save, 'click');
+  await settle(10);
+  assert.deepEqual(api._stats.puts, []);
+});
+
+test('accounts: 旧用户名带首尾空格时,只改昵称不能把用户名一起提交', async () => {
+  const { api, dom, sections } = bootAccounts(proxyHandler(null, ' u1 '));
+  sections.accounts.onShow();
+  const f = await openEdit(dom);
+  dom.document.getElementById('accNick').value = 'renamed';
+  fire(f.save, 'click');
+  assert.ok(await waitFor(() => api._stats.puts.length > 0));
+  assert.deepEqual(api._stats.puts[0].body, { nickname: 'renamed' });
+});
+
+for (const [name, edit, body] of [
+  ['只改地址', (f) => { f.url.value = 'socks5://n.example:1080'; }, { proxyUrl: 'socks5://n.example:1080' }],
+  ['清空地址', (f) => { f.url.value = ''; }, { proxyUrl: '' }],
+  ['清空用户名', (f) => { f.user.value = ''; }, { proxyUsername: '' }],
+  ['只改密码', (f) => { f.pass.value = 'pw2'; }, { proxyPassword: 'pw2' }]
+]) {
+  test('accounts: 编辑代理时只提交改动的部分 —— ' + name, async () => {
+    const { api, dom, sections } = bootAccounts(proxyHandler());
+    sections.accounts.onShow();
+    const f = await openEdit(dom);
+    edit(f);
+    fire(f.save, 'click');
+    assert.ok(await waitFor(() => api._stats.puts.length > 0), '改了代理却没有提交');
+    assert.deepEqual(api._stats.puts[0], { path: '/credentials/1', body });
+  });
+}
+
+test('i18n: 代理相关文案五种语言齐全', () => {
+  const win = {};
+  new Function('window', readFileSync(path.join(JS_DIR, 'i18n-dict.js'), 'utf8'))(win);
+  for (const key of ['acc.dupNotSaved', 'add.priorityHint', 'login2.importResult', 'usg.inN', 'usg.outN', 'edit.proxyClearAuth', 'edit.onlyChanged', 'edit.proxyHint', 'edit.profileArnConfigured', 'accForm.proxyUrlInvalid',
+    'accForm.proxyNeedsUrl', 'accForm.proxyNeedsUser', 'accForm.proxySocks4NoAuth']) {
+    for (const lang of ['zh-CN', 'zh-TW', 'en', 'ja', 'ko']) {
+      assert.ok(win.I18N[key] && win.I18N[key][lang], key + ' 缺 ' + lang);
+    }
+  }
+});
+
+test('accounts: 代理被后端拒绝时显示本地化原因,且与后端常量对得上', async () => {
+  const rust = readFileSync(path.join(JS_DIR, '../../src/kiro/credential.rs'), 'utf8');
+  for (const [name, key] of [
+    ['PROXY_URL_HINT', 'accForm.proxyUrlInvalid'],
+    ['PROXY_NEEDS_URL', 'accForm.proxyNeedsUrl'],
+    ['PROXY_NEEDS_USERNAME', 'accForm.proxyNeedsUser'],
+    ['PROXY_SOCKS4_NO_AUTH', 'accForm.proxySocks4NoAuth']
+  ]) {
+    const m = new RegExp('pub const ' + name + String.raw`: &str =\s*("(?:[^"\\]|\\.)*")`).exec(rust);
+    assert.ok(m, 'credential.rs 里找不到 ' + name);
+    const { api, dom, sections } = bootAccounts(proxyHandler(() => { throw apiError(400, JSON.parse(m[1])); }));
+    sections.accounts.onShow();
+    const f = await openEdit(dom);
+    f.url.value = 'x';
+    fire(f.save, 'click');
+    assert.ok(await waitFor(() => api._stats.toasts.length > 0));
+    assert.equal(api._stats.toasts[0].msg, key);
+    assert.ok(!f.save.disabled, '被拒后应当能改了再存');
+  }
+});
+
+test('accounts: 只有密码的代理认证也能清除,且勾了清除就不再带上输入框里的内容', async () => {
+  const { api, dom, sections } = bootAccounts(proxyHandler(null, ''));
+  sections.accounts.onShow();
+  const f = await openEdit(dom);
+  const clear = dom.document.getElementById('accProxyClearAuth');
+  assert.ok(clear, '设了代理密码就应当有清除入口');
+  f.pass.value = 'typed';
+  clear.checked = true;
+  fire(clear, 'change');
+  assert.ok(f.user.disabled && f.pass.disabled, '勾选清除后不该还能填');
+  fire(f.save, 'click');
+  assert.ok(await waitFor(() => api._stats.puts.length > 0));
+  assert.deepEqual(api._stats.puts[0].body, { proxyUsername: '' });
+});
+
+test('accounts: 没有代理认证时不显示清除入口', async () => {
+  const { dom, sections } = bootAccounts(accountsHandler());
+  sections.accounts.onShow();
+  await openEdit(dom);
+  assert.equal(dom.document.getElementById('accProxyClearAuth'), null);
+});
+
+// 从新增菜单打开「粘贴 Refresh Token」表单。
+function openAdd(dom) {
+  let item = dom.document.querySelectorAll('.add-menu [data-i18n="accForm.pasteToken"]')[0];
+  assert.ok(item, '新增菜单里应当有「粘贴 Refresh Token」');
+  while (!(item.listeners && item.listeners.click)) item = item.parentNode;
+  fire(item, 'click');
+}
+
+test('accounts: 新增已存在的账号要说明没有保存,并留着弹窗', async () => {
+  for (const duplicate of [true, false]) {
+    const base = accountsHandler();
+    const { api, dom, sections } = bootAccounts((p, method, body) => (
+      p === '/credentials' && method === 'POST' ? { success: true, credentialId: 1, duplicate } : base(p, method, body)
+    ));
+    sections.accounts.onShow();
+    openAdd(dom);
+    dom.document.getElementById('accToken').value = 'rt';
+    const save = dom.document.querySelectorAll('.modal-footer button').filter((b) => b.textContent === 'add.submit')[0];
+    fire(save, 'click');
+    assert.ok(await waitFor(() => api._stats.toasts.length > 0));
+    assert.equal(api._stats.toasts[0].msg, duplicate ? 'acc.dupNotSaved' : 'acc.saved');
+    // 成功后关弹窗并重新拉列表;重复时两样都不做,改了还能再提交。
+    await settle(20);
+    const lists = api._stats.calls.filter((p) => p === '/credentials').length;
+    assert.equal(lists, duplicate ? 2 : 3, '首次加载 + 提交' + (duplicate ? '' : ' + 重新加载'));
+    assert.equal(!!save.disabled, !duplicate);
+  }
+});
+
+test('accounts: 额度耗尽或封禁的账号重启后(失败计数为 0)仍能重置', async () => {
+  const base = accountsHandler();
+  const reasons = ['quota', 'banned', 'none'];
+  const { dom, sections } = bootAccounts((p, method, body) => {
+    if (p !== '/credentials') return base(p, method, body);
+    return { credentials: reasons.map((r, i) => ({ id: i + 1, nickname: 'a' + i, disabled: false, failureCount: 0, statusReason: r })) };
+  });
+  sections.accounts.onShow();
+  const btns = () => dom.document.querySelectorAll('.account-row [data-i18n-title="acc.reset"]');
+  assert.ok(await waitFor(() => btns().length === 3), '账号行应当已经渲染');
+  assert.deepEqual(btns().map((b) => !b.disabled), [true, true, false]);
+});
+
+const quotaCount = (dom) => Number(/acc\.filter\.quota \((\d+)\)/.exec(textOf(dom.document.getElementById('accountsStatusFilter')))[1]);
+const creditsCard = (dom) => {
+  const key = dom.document.querySelectorAll('[data-i18n="acc.statCredits"]')[0];
+  return /—|\d+(\.\d+)?/.exec(textOf(key.parentNode).replace('acc.statCredits', ''))[0];
+};
+
+test('accounts: 重置额度耗尽的账号后,缓存里的旧余额不能又把它显示成额度耗尽', async () => {
+  const nextResetAt = Math.floor(Date.now() / 1000) + 3600;
+  let gated = true;
+  const base = accountsHandler();
+  const { api, dom, sections } = bootAccounts((p, method, body) => {
+    if (p === '/credentials') return { credentials: [{ id: 1, nickname: 'a', failureCount: 0, statusReason: gated ? 'quota' : 'none' }] };
+    if (method === 'POST' && p.endsWith('/reset')) { gated = false; return {}; }
+    if (p.endsWith('/balance')) return { remaining: 0, nextResetAt, quotaExhausted: gated };
+    return base(p, method, body);
+  });
+  const balances = () => api._stats.calls.filter((p) => p.endsWith('/balance')).length;
+  const reset = () => dom.document.querySelectorAll('.account-row [data-i18n-title="acc.reset"]')[0];
+  const reload = async () => {
+    const n = balances();
+    sections.accounts.onShow();
+    assert.ok(await waitFor(() => balances() > n)); await settle(10);
+  };
+  await reload();
+  assert.equal(quotaCount(dom), 1);
+  const before = balances();
+  fire(reset(), 'click');
+  assert.ok(await waitFor(() => balances() > before)); await settle(10);
+  assert.equal(quotaCount(dom), 0, '后端已放行,不该还显示额度耗尽');
+  assert.ok(reset().disabled);
+  await reload();   // 重新打开页面也一样,判断依据在后端
+  assert.equal(quotaCount(dom), 0);
+  gated = true;   // 后端再次确认额度耗尽
+  await reload();
+  assert.equal(quotaCount(dom), 1);
+  assert.ok(!reset().disabled);
+});
+
+test('accounts: 筛选「健康」时账号额度归零,要当场移出列表,全选不会选中没显示的账号', async () => {
+  const nextResetAt = Math.floor(Date.now() / 1000) + 3600;
+  let remaining = 5;
+  const base = accountsHandler();
+  const list = Array.from({ length: 60 }, (_, i) => ({ id: i + 1, nickname: 'a' + i, failureCount: 0, statusReason: 'none' }));
+  const { api, dom, sections } = bootAccounts((p, method, body) => {
+    if (p === '/credentials') return { credentials: list };
+    if (p.endsWith('/balance')) return p.includes('/1/') ? { remaining, nextResetAt, quotaExhausted: remaining <= 0 } : { remaining: 5 };
+    return base(p, method, body);
+  });
+  sections.accounts.onShow();
+  const balances = () => api._stats.calls.filter((p) => p.endsWith('/balance')).length;
+  assert.ok(await waitFor(() => balances() === 60)); await settle(10);
+  const sel = dom.document.getElementById('accountsStatusFilter');
+  sel.value = 'healthy'; fire(sel, 'change');
+  const ids = () => dom.document.querySelectorAll('.account-row[data-acct-id]').map((r) => r.getAttribute('data-acct-id') || r.dataset.acctId);
+  const before = ids();
+  assert.ok(before.includes('1') && before.length < 60, '第一页应当有 1 号,且还有下一页');
+  remaining = 0;
+  fire(dom.document.querySelectorAll('.account-row [data-i18n-title="acc.balance"]')[0], 'click');
+  assert.ok(await waitFor(() => balances() === 61)); await settle(10);
+  const after = ids();
+  assert.ok(!after.includes('1'), '1 号已不健康,不该还在列表里');
+  assert.equal(after.length, before.length, '后面的账号应当补上来');
+  selectPage(dom);
+  assert.deepEqual(checkedIds(dom), after, '全选只能选中显示着的');
+});
+
+const rowIds = (dom) => dom.document.querySelectorAll('.account-row[data-acct-id]').map((r) => r.getAttribute('data-acct-id'));
+const checkedIds = (dom) => dom.document.querySelectorAll('.account-row[data-acct-id]')
+  .filter((r) => r.querySelectorAll('input')[0].checked).map((r) => r.getAttribute('data-acct-id'));
+function selectPage(dom) {
+  const btn = dom.document.querySelectorAll('button').filter((b) => b.textContent === 'acc.selectPage')[0];
+  assert.ok(btn, '应当有「全选当前页」');
+  fire(btn, 'click');
+}
+
+for (const early of [false, true]) {
+  test('accounts: 重新查余额后账号恢复健康 —— ' + (early ? '查询没回来就全选,只选中当时显示着的' : '筛选列表要跟着变'), async () => {
+    let exhausted = true;
+    const base = accountsHandler();
+    const { api, dom, sections } = bootAccounts((p, method, body) => {
+      if (p === '/credentials') return { credentials: [1, 2].map((id) => ({ id, nickname: 'a' + id, failureCount: 0, statusReason: 'none' })) };
+      if (p === '/credentials/1/balance') return exhausted ? { remaining: 0 } : { remaining: 9 };   // 上游没给恢复时刻
+      if (p === '/credentials/2/balance') return { remaining: 10, quotaExhausted: false };
+      return base(p, method, body);
+    });
+    const balances = () => api._stats.calls.filter((p) => p.endsWith('/balance')).length;
+    const filter = (v) => { const s = dom.document.getElementById('accountsStatusFilter'); s.value = v; fire(s, 'change'); };
+    sections.accounts.onShow();
+    assert.ok(await waitFor(() => balances() === 2)); await settle(10);
+    filter('healthy');
+    assert.deepEqual(rowIds(dom), ['2']);
+    exhausted = false;
+    fire(dom.document.getElementById('accountsQueryInfoBtn'), 'click');
+    if (early) {
+      selectPage(dom);
+      assert.deepEqual(checkedIds(dom), ['2']);
+    }
+    assert.ok(await waitFor(() => balances() === 4)); await settle(10);
+    assert.deepEqual(rowIds(dom), ['1', '2']);
+    filter('quota');
+    assert.deepEqual(rowIds(dom), []);
+  });
+}
+
+test('accounts: 查完余额后跨过恢复时刻,旧余额作废;刚查到的不受影响', async () => {
+  const realNow = Date.now;
+  try {
+    for (const [resetInSecs, quotaExhausted, kept] of [[3600, true, false], [3600, false, false], [-3600, false, true]]) {
+      Date.now = realNow;
+      const nextResetAt = Math.floor(realNow() / 1000) + resetInSecs;
+      const { api, dom, sections } = bootAccounts(accountsHandler((p) => {
+        if (p.endsWith('/balance')) return { remaining: 10, nextResetAt, quotaExhausted };
+      }));
+      sections.accounts.onShow();
+      const calls = (re) => api._stats.calls.filter((p) => re.test(p)).length;
+      assert.ok(await waitFor(() => calls(/balance$/) === 2)); await settle(10);
+      assert.equal(creditsCard(dom), '20.0');
+      Date.now = () => realNow() + 7200e3;   // 两小时后切回页面
+      dom.document.dispatch('visibilitychange');
+      assert.ok(await waitFor(() => calls(/^\/credentials$/) === 2)); await settle(10);
+      assert.equal(calls(/balance$/), 2, '静默刷新不该重新查余额');
+      assert.equal(creditsCard(dom), kept ? '20.0' : '—');
+      assert.equal(quotaCount(dom), 0);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('accounts: 账号在别处重置后,静默刷新要去掉旧的额度耗尽', async () => {
+  for (const remaining of [10, 0]) {
+    const base = accountsHandler();
+    const { api, dom, sections } = bootAccounts((p, method, body) => {
+      if (p === '/credentials') return { credentials: [{ id: 1, nickname: 'a', failureCount: 0, statusReason: 'none', healthStatus: 'healthy' }] };
+      if (p.endsWith('/balance')) return { remaining, nextResetAt: Math.floor(Date.now() / 1000) + 3600, quotaExhausted: true };
+      return base(p, method, body);
+    });
+    sections.accounts.onShow();
+    const calls = (re) => api._stats.calls.filter((p) => re.test(p)).length;
+    assert.ok(await waitFor(() => calls(/balance$/) === 1)); await settle(10);
+    assert.equal(quotaCount(dom), 1);
+    dom.document.dispatch('visibilitychange');   // 切回页面 → 静默刷新列表,不重查余额
+    assert.ok(await waitFor(() => calls(/^\/credentials$/) === 2)); await settle(10);
+    assert.equal(calls(/balance$/), 1);
+    assert.equal(quotaCount(dom), 0);
+  }
+});
+
+test('accounts: 后端说额度已耗尽时,缓存里的正余额不能把它显示成健康', async () => {
+  const { api, dom, sections } = bootAccounts(accountsHandler((p) => {
+    if (p.endsWith('/balance')) return { remaining: 10, quotaExhausted: p.includes('/2/') };
+  }));
+  sections.accounts.onShow();
+  assert.ok(await waitFor(() => api._stats.calls.filter((p) => p.endsWith('/balance')).length === 2)); await settle(10);
+  assert.equal(quotaCount(dom), 1);
+  assert.equal(creditsCard(dom), '20.0', '积分合计仍按查到的余额算');
+});
+
+test('accounts: 批量验活查到零余额后,重置按钮和筛选条数当场更新', async () => {
+  const nextResetAt = Math.floor(Date.now() / 1000) + 3600;
+  let remaining = 5;
+  const { api, dom, sections } = bootAccounts(accountsHandler((p) => {
+    if (p.endsWith('/balance')) return { remaining, nextResetAt, quotaExhausted: remaining <= 0 };
+  }));
+  sections.accounts.onShow();
+  const balances = () => api._stats.calls.filter((p) => p.endsWith('/balance')).length;
+  assert.ok(await waitFor(() => balances() === 2)); await settle(10);
+  const row = () => dom.document.querySelectorAll('.account-row[data-acct-id]')[1];
+  const cb = row().querySelectorAll('input')[0];
+  cb.checked = true; fire(cb, 'change');
+  remaining = 0;
+  const verify = dom.document.querySelectorAll('button').filter((b) => b.textContent === 'acc.batchVerify')[0];
+  assert.ok(verify, '选中账号后应当有「批量验活」');
+  fire(verify, 'click');
+  assert.ok(await waitFor(() => balances() === 3)); await settle(10);
+  assert.equal(quotaCount(dom), 1);
+  assert.ok(!row().querySelector('[data-i18n-title="acc.reset"]').disabled);
+});
+
+test('accounts: 余额为 0 的快照过了恢复时刻就作废,没过则可以重置', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  for (const [nextResetAt, quota] of [[now + 3600, true], [now - 3600, false]]) {
+    const { api, dom, sections } = bootAccounts(accountsHandler((p) => {
+      if (p.endsWith('/balance')) return { remaining: 0, nextResetAt, quotaExhausted: quota };
+    }));
+    sections.accounts.onShow();
+    assert.ok(await waitFor(() => api._stats.calls.filter((p) => p.endsWith('/balance')).length === 2));
+    await settle(10);
+    const row = dom.document.querySelectorAll('.account-row[data-acct-id]')[1];   // 失败计数为 0 的那个
+    assert.equal(quotaCount(dom), quota ? 2 : 0);
+    assert.equal(row.querySelector('.stat-n[data-bal-cell]').textContent, quota ? '0.0' : 'common.unset');
+    assert.equal(creditsCard(dom), quota ? '0.0' : '—', '作废的余额不该算进全局积分');
+    assert.equal(!row.querySelector('[data-i18n-title="acc.reset"]').disabled, quota);
+  }
+});
+
+test('accounts: 新增时优先级留空就不传(后端取 999),填了照传,0 也算填了', async () => {
+  for (const [typed, want] of [['', undefined], ['0', 0], ['12', 12]]) {
+    const { api, dom, sections } = bootAccounts(accountsHandler());
+    sections.accounts.onShow();
+    openAdd(dom);
+    assert.equal(dom.document.getElementById('accPriority').value || '', '', '不该预填 0:那是最高优先级');
+    dom.document.getElementById('accToken').value = 'rt';
+    dom.document.getElementById('accPriority').value = typed;
+    fire(dom.document.querySelectorAll('.modal-footer button').filter((b) => b.textContent === 'add.submit')[0], 'click');
+    assert.ok(await waitFor(() => api._stats.posts.length > 0));
+    assert.equal(api._stats.posts[0].body.priority, want);
+  }
+});
+
+test('accounts: 用量弹窗不写死中文', async () => {
+  const { dom, sections } = bootAccounts(accountsHandler((p) => {
+    if (p.endsWith('/usage/records')) return { total: 1, records: [{ model: 'm', inputTokens: 12, outputTokens: 3 }] };
+  }));
+  sections.accounts.onShow();
+  const btn = () => dom.document.querySelectorAll('.account-row [data-i18n-title="acc.viewUsage"]')[0];
+  assert.ok(await waitFor(() => !!btn()));
+  fire(btn(), 'click');
+  assert.ok(await waitFor(() => textOf(dom.document.body).includes('usg.inN')), '应当用词条而不是写死的文字');
+  for (const cls of ['.usage-strip', '.ubm-meta']) {
+    const text = textOf(dom.document.querySelectorAll(cls)[0]);
+    assert.match(text, /usg\.inN[\s\S]*usg\.outN/, cls);
+    assert.doesNotMatch(text, /[\u4e00-\u9fff]/, cls);
+  }
+});
+
 // -------------------------------------------------------------- API 管理 ----
 
 test('apikeys: 编辑保存失败要说"保存失败",不能弹"API 密钥已保存"', async () => {
@@ -773,6 +1163,24 @@ test('settings: client identity form edits the saved (pending-restart) values, n
   assert.deepEqual(api._stats.puts[0], { path: '/config/client-identity', body: { kiroCliVersion: '3.4.0' } });
 });
 
+// Gemini SDK 会自己把「接口版本」拼进路径:地址里再带 /v1beta 会拼重,只给地址不给版本
+// 又会落到 SDK 默认的 /v1,两种都是 404。所以地址只到端口,版本单独指定。
+test('settings: Gemini 接入示例的地址只到端口,接口版本单独指定为 v1beta', () => {
+  const { host, sections } = boot('sec-settings.js', 'sec-settings', () => ({}));
+  sections.settings.init();
+  const card = host.querySelector('.int-card');
+  const pick = (label) => card.querySelectorAll('.seg-btn').find((b) => b.textContent === label).click();
+  const code = () => card.querySelector('code').textContent;
+
+  pick('Gemini');
+  pick('Python');
+  assert.ok(code().includes('http_options={"base_url": "http://test.local", "api_version": "v1beta"}'), code());
+  pick('Node.js');
+  assert.ok(code().includes('httpOptions: { baseUrl: "http://test.local", apiVersion: "v1beta" }'), code());
+  pick('cURL');
+  assert.ok(code().includes('"http://test.local/v1beta/models/'), code());
+});
+
 // ---------------------------------------------------------------- 模型测试 ----
 
 test('modeltest: 只配了主 API Key 时,发完一条消息密钥下拉框不能被锁死', async () => {
@@ -796,7 +1204,6 @@ test('modeltest: 只配了主 API Key 时,发完一条消息密钥下拉框不�
   fire(host.querySelector('#mtSendBtn'), 'click');
   await settle(20);
 
-  // 修复前:setSending(false) 里 `on || !state.keys.length` → 没创建密钥就恒 true,
-  // 下拉框被永久禁用,整场会话都点不开。
+  // setSending(false) 若只看 state.keys.length,没创建密钥时下拉框会一直禁用。
   assert.equal(keySel.disabled, false, '发送结束后密钥下拉框被锁死了');
 });

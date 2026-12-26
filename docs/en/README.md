@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.23.0-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.3-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -58,18 +58,21 @@
 
 | Date | Update |
 |------|--------|
-| 2026-12-12 | v0.23.0 - 🎯 **CLI client identity upgraded to official 3.10.2**. Default `kiroCliVersion` `3.3.0` → `3.10.2`, aligning with the official Kiro CLI; endpoints, call style (x-amz-target RPC), UA structure and origin unchanged, only the version number (the underlying crate was refactored to chat-cli-v2 but the upstream request fingerprint is unchanged). Verified with a real social account under the CLI identity across all four calls (200). CLI is an optional fallback; the default remains ide-runtime. |
-| 2026-12-12 | v0.22.0 - 🎯 **IDE client identity upgraded to official 1.7.25**. Default IDE version `1.4.178` → `1.7.25`, built-in agent runtime (KAS) `0.66.102-hotfix.1` → `0.66.164`, aligning with the current official Kiro IDE; endpoints, routes and request body unchanged, CLI identity and Node version unchanged. Verified against a real account: conversation / model list / balance / web search. |
-| 2026-11-15 | v0.21.0 - 🎯 **New "IDE new endpoint" identity, now the default**. The official IDE 1.4.x defaults to the new `runtime`/`management.kiro.dev` services; `upstreamEndpoint` is now `ide` (old host, fallback) / `ide-runtime` (default) / `cli` (official CLI). All four calls verified with a real account; deployments without an explicit setting switch off the disabled old host on upgrade. |
+| 2026-12-24 | v0.23.3 - 🛠️ **A batch of small fixes**. Upstream 429s are no longer missing from the throttle log; out-of-quota accounts no longer look healthy after a restart; batch import honors the given priority and weight; web search supports streaming; adding an existing account now says nothing was saved; proxy credentials can be cleared on their own; the usage dialog follows the UI language. |
+| 2026-12-24 | v0.23.2 - 🛠️ **Fixed proxy changes being dropped when editing an account**. Changes are now saved and apply to new requests right away; the edit form shows the current proxy and can clear it; an unusable proxy URL is reported instead of being shown as saved. |
+| 2026-12-24 | v0.23.1 - 🛠️ **Fixed the Gemini example in the admin panel**. The old snippet returned 404 when copied as is; the base URL now stops at the port and the API version is set separately to `v1beta`. Source comments were also trimmed; all other behavior is unchanged. |
+| 2026-12-12 | v0.23.0 - 🎯 **Default Kiro CLI version updated to 3.10.2**. Default `kiroCliVersion` `3.3.0` → `3.10.2`; all other behavior is unchanged. Conversation / model list / balance / web search all verified working. The CLI endpoint remains optional; the default is still ide-runtime. |
+| 2026-12-12 | v0.22.0 - 🎯 **Default Kiro IDE version updated to 1.7.25**. Default `kiroVersion` `1.4.178` → `1.7.25`, built-in agent runtime (KAS) `0.66.102-hotfix.1` → `0.66.164`; all other behavior is unchanged. Conversation / model list / balance / web search all verified working. |
+| 2026-11-15 | v0.21.0 - 🎯 **New "IDE new endpoint" option, now the default**. The old upstream host has been disabled, so requests now go to the new `runtime`/`management.kiro.dev` services; `upstreamEndpoint` is now `ide` (old host, fallback) / `ide-runtime` (default) / `cli`. Conversation / model list / balance / web search all verified working; deployments without an explicit setting switch off the disabled old host on upgrade. |
 | 2026-11-15 | v0.20.0 - 🛠️ **The old client version has been disabled upstream; upgrading to this release is required**. ① The default IDE version is now 1.4.178; change or remove an explicit `kiroVersion` of `0.11.107`. ② `profileArn` is filled and saved automatically; neither a disabled version nor a profile configuration error penalizes accounts, and an account with a profile problem is skipped in favor of the next one. ③ An optional CLI endpoint and client identity settings with official version checks are available; changes require a restart. |
 | 2026-11-06 | v0.19.0 - 🛠️ **Correct streaming account status and usage records; retry opening errors across protocols**. ① Count success only after normal stream completion; midstream errors count as failures and client disconnects do not affect account status. ② Pre-read waits for content, retrying errors after metering or partial-frame disconnects; if all accounts reject at the start, return non-200. ③ Failures without output or upstream metering are not recorded; consumed failures are `failed: true`, client disconnects with consumption are recorded as `false`, and summary counts are deduplicated by failure status. |
 | 2026-11-06 | v0.18.1 - 🛠️ **Ordinary error events no longer masquerade as successes; account tokens are saved correctly**. ① Upstream error events now follow the exception-frame path across all four protocols and signal throttling to the account pool. ② IAM Identity Center / Builder ID login and refresh now save `accessToken`; existing credentials need no migration and are corrected on their next refresh. |
 | 2026-11-06 | v0.18.0 - 🛡️ **Upstream refusals are no longer reported as empty successful answers**. All four protocols now report their native refusal markers in streaming and non-streaming responses while preserving prior text. Check the finish reason and do not execute tool calls from a refused turn. |
 | 2026-08-19 | v0.17.2 - 📄 **Documentation only — the code is identical to v0.17.1, no redeploy needed.** ①Nine rows in the multilingual README update tables were in the wrong language (Traditional Chinese got Simplified; Japanese and Korean got English), because two texts were reused across six files instead of writing each language; all 60 rows have now been checked individually. ②Version contracts were missing from the five API.md files — v0.15.0 was absent from the Japanese, Korean and Traditional Chinese copies, and that is the release where server-side search actually landed (adding `server_tool_use` / `web_search_tool_result`), so readers of those three languages could not see it at all; v0.16.0 was missing from all five. Both are now complete. ③Added the v0.17 contract text and swept stale version strings |
 | 2026-08-11 | v0.17.1 - 🩹 **Fixes a regression from v0.17.0**: the OpenAI/Gemini/Responses streaming exits could **swallow the tail of a response**. When thinking-stripping was wired into them last release, only the splitter's feed side was connected, not the end-of-stream flush — the splitter holds back the last few bytes to catch a `<thinking` tag split across chunks, so without that flush any response ending in a `<` (`<div`, `<Component` — very common in code) lost its tail. The native Anthropic exit was always correct; these three were missed when newly wired |
-| 2026-08-10 | v0.17.0 - 🎯 **One question, asked of every past fix: did it actually reach every call site?** A shared helper gets fixed but one caller never switches to it — or a file keeps a **private function of the same name** that shadows the shared one, so a repo-wide search makes it look unified. This round found 26 such gaps; a re-audit after fixing them caught 6 more that were only half-done. Highlights: ①**every ksk account shared one machineId on the data plane** — the private copy derived it from the refresh token, which ksk credentials simply don't have, so they all collapsed onto one constant (one machine appearing to run dozens of accounts), while balance/model-list paths computed their own; ②**a 200 carrying an exception inside the event stream was recorded as success** — the verdict was written the moment the 200 arrived, so bad accounts were never penalised and never retried elsewhere; ③**the legacy enable/disable endpoints never persisted, and normal shutdown (docker stop) never flushed the pool** — every container restart forgot quota/ban/machineId verdicts and relearned them at your expense; ④token keep-alive used a second availability rule missing the quota tier, so already-rejected accounts kept getting refreshed; ⑤**shortened tool names were restored on only one of four streaming exits**, leaving three protocols to hand clients a tool name they never declared. Added: extended thinking on OpenAI/Gemini/Responses (with thinking stripped on the way back — enabling it without that is worse than leaving it off), session identity on those three, Gemini SSE keep-alive, CORS, and a `KIRO_API_KEY` env var |
-| 2026-08-10 | v0.16.0 - 🔍 **Another independent re-audit turned up six gaps — several of them earlier fixes that had only landed halfway.** ① The `amz-sdk-invocation-id` UUID fix had reached **3 of 5 call sites**: balance and models_cache each kept a private function of the same name, shadowing the shared one, so a repo-wide search made it look unified while the same Bearer sent a UUID on the data plane and bare hex on the balance query. ② **The login flow sent no headers at all to the oidc host — not even a User-Agent** — the very defect fixed for token refresh in v0.10.0, on an adjacent path of the *same host*; worse, registration went bare while the same `clientId` refreshed minutes later with perfect aws-sdk-js headers, and that inconsistency correlates more easily than plain bareness. ③ **Region resolution differed across three links** (data plane used the profileArn, balance and model list used a bare `cred.region`), so balance queries never resolved and one Bearer hit two regions within a minute. ④ Tool names in the history skipped the shortening applied to the tool list. ⑤ **Changing priority did not trigger reselection**, making it a no-op in the sticky default. ⑥ **A fully stopped pool had no path back** — an upstream wobble could stop every account and leave the pool dead until someone restarted it. Also: the README history now keeps only the 10 most recent entries |
-| 2026-08-10 | v0.15.0 - 🔁 **Quota-exhausted accounts no longer have to be relearned after every restart.** The user asked directly: "aren't exhausted accounts already disabled — why do requests still reach them?" They were disabled, but **only in memory**: v0.10.2 deliberately kept runtime verdicts off disk so one permission blip could not write an account off permanently — but quota is precisely the kind that has a **known recovery time**. So every deploy wiped the knowledge and the pool rediscovered it using **the user's requests** (measured: 13 exhausted accounts meant two 502s before the third request succeeded). It is now persisted with its reset time, survives restarts and returns to the pool automatically; the time comes from upstream's `nextResetAt` when available, falling back to the first of next month. Also: **the server-side `web_search` tool actually works now** — it used to be merely tolerated (no longer a 400 since v0.11.0) while never searching, so the model answered with ordinary text and the client believed a search had happened. Such requests are now intercepted before the data plane, sent to the upstream `/mcp` endpoint, and returned as `server_tool_use` + `web_search_tool_result` |
+| 2026-08-10 | v0.17.0 - 🎯 **One question, asked of every past fix: did it actually reach every call site?** A shared helper gets fixed but one caller never switches to it — or a file keeps a **private function of the same name** that shadows the shared one, so a repo-wide search makes it look unified. This round found 26 such gaps; a re-audit after fixing them caught 6 more that were only half-done. Highlights: ①**a 200 carrying an exception inside the event stream was recorded as success** — the verdict was written the moment the 200 arrived, so bad accounts were never penalised and never retried elsewhere; ②**the legacy enable/disable endpoints never persisted, and normal shutdown (docker stop) never flushed the pool** — every container restart forgot quota/disabled/machineId verdicts and relearned them at your expense; ③token keep-alive used a second availability rule missing the quota tier, so already-rejected accounts kept getting refreshed; ④**shortened tool names were restored on only one of four streaming exits**, leaving three protocols to hand clients a tool name they never declared. Added: extended thinking on OpenAI/Gemini/Responses (with thinking stripped on the way back — enabling it without that is worse than leaving it off), session identity on those three, Gemini SSE keep-alive, CORS, and a `KIRO_API_KEY` env var |
+| 2026-08-10 | v0.16.0 - 🔍 **Another independent re-audit turned up six gaps — several of them earlier fixes that had only landed halfway.** ① The request ID format fix had reached **3 of 5 call sites**: balance and models_cache each kept a private function of the same name, shadowing the shared one, so a repo-wide search made it look unified. ② **The login flow was missing request headers** and did not match token refresh; both now share the same set. ③ **Region resolution differed across three links** (data plane used the profileArn, balance and model list used a bare `cred.region`), so balance queries never resolved. ④ Tool names in the history skipped the shortening applied to the tool list. ⑤ **Changing priority did not trigger reselection**, making it a no-op in the sticky default. ⑥ **A fully stopped pool had no path back** — an upstream wobble could stop every account and leave the pool dead until someone restarted it. Also: the README history now keeps only the 10 most recent entries |
+| 2026-08-10 | v0.15.0 - 🔁 **Quota-exhausted accounts no longer have to be relearned after every restart.** The user asked directly: "aren't exhausted accounts already disabled — why do requests still reach them?" They were disabled, but **only in memory**: v0.10.2 deliberately kept runtime verdicts off disk so one permission blip could not write an account off permanently — but quota is precisely the kind that has a **known recovery time**. So every deploy wiped the knowledge and the pool rediscovered it using **the user's requests** (measured: two 502s before the third request succeeded). It is now persisted with its reset time, survives restarts and returns to the pool automatically; the time comes from upstream's `nextResetAt` when available, falling back to the first of next month. Also: **the server-side `web_search` tool actually works now** — it used to be merely tolerated (no longer a 400 since v0.11.0) while never searching, so the model answered with ordinary text and the client believed a search had happened. Such requests are now intercepted before the data plane, sent to the upstream `/mcp` endpoint, and returned as `server_tool_use` + `web_search_tool_result` |
 
 ---
 
@@ -92,16 +95,18 @@
 
 ### 🔄 Account Pool & Token Self-Healing
 
-- **Multi-account round-robin**: `priority` (equal-weight round-robin, default) and `balanced` (weighted by `weight`) strategies, switchable at runtime from the admin panel
-- Per-account RPM rate limiting and tiered cooldown; consecutive failures are handled differently by category (permanent invalidation / ambiguous auth / quota / transient)
+- **Multi-account scheduling**: `priority` (default; stays on the current account and switches only when it becomes unavailable, lowest priority number first) and `balanced` (round-robin weighted by `weight`) strategies, switchable at runtime from the admin panel
+- Per-account RPM limiting and failure cooldown; failures are handled by category (permanent invalidation / ambiguous auth / quota / transient)
 - Tokens are **refreshed in memory automatically** on expiry (single-flight coordinated to avoid concurrent-refresh 401 cascades); on success the refreshed credentials are atomically written back to `credentials.json`
 - Three login flows supported — Builder ID device code / IAM SSO authorization code / social token — and credentials can drop in existing Kiro data
 
-### 🔀 Endpoint Fallback & Cross-Account Retry
+### 🔀 Failure Retry & Account Switching
 
-- Kiro IDE → CodeWhisperer → AmazonQ multi-endpoint fallback in order, auto-switching on `429`/network errors
-- Account-level failures automatically retry across accounts; deterministic request errors (such as an unsupported model, `INVALID_MODEL_ID`) are **not blindly retried and do not penalize accounts** — the upstream reason is returned directly to the client
-- Body-aware failure classification: only genuine credential invalidation is permanently disabled, while quota/risk-control/rate-limit all cool down and self-heal
+- Each client identity has a single conversation endpoint, chosen by `upstreamEndpoint` (`ide-runtime` by default, `ide` or `cli`)
+- On `429`, `5xx` or a network error, the service backs off and retries on another account, trying up to 3 accounts per request
+- If an account is out of quota, does not support the requested model, or has its configuration rejected, the service moves to the next account without using up one of those attempts
+- Errors in the request itself are **not retried and do not penalize the account**; the upstream reason goes straight back to the client
+- Body-aware failure classification: only genuine credential invalidation disables an account permanently. Transient failures such as throttling recover after a cooldown; accounts that are out of quota or suspended upstream are taken out of use
 
 ### 🖥 Web Management Panel
 
@@ -122,8 +127,8 @@
 
 ### 🧭 Model Name Mapping
 
-- The model name passed by the client is matched to one of 18 internal Kiro model ids by **lowercase substring** (no match → `400`) — the 17 of the admin catalog plus `auto`, which that catalog does not list
-- The protocol `/models` endpoints return a **fixed, hard-coded three-entry list** — it is compiled in, not derived from your pool, so it is neither tier-filtered nor the full set of accepted names. `GET /api/admin/models` is the real catalog (live per-pool union, falling back to all 17)
+- The model name passed by the client is matched to one of 19 internal Kiro model ids by **lowercase substring** (no match → `400`) — the 18 in the built-in catalog plus `auto`, which that catalog does not list
+- The three protocol `/models` endpoints return the **same built-in catalog** of 18 models, in the same order — it is compiled in, not derived from your pool, so it is not tier-filtered. `GET /api/admin/models` returns the union of the models your accounts offer upstream, and uses the built-in catalog only when that union is empty
 
 ### ⚡ High-Performance Architecture
 
@@ -163,14 +168,14 @@
 │  +-----------+    +----------------+    +---------------+   │
 │                                                             │
 │  +-----------+    +----------------+    +---------------+   │
-│  | Endpoint  |    | Usage / Balance|    |  Live Logs    |   │
-│  | Fallback  |    |  Stats + Cache |    |   (SSE)       │   │
+│  | Retry &   |    | Usage / Balance|    |  Live Logs    |   │
+│  | Backoff   |    |  Stats + Cache |    |   (SSE)       │   │
 │  +-----------+    +----------------+    +---------------+   │
 │                                                             │
 └─────────────────────────────────────────────────────────────┘
                            |
                   Kiro Data Plane (AWS eventstream)
-             Kiro IDE → CodeWhisperer → AmazonQ fallback
+              (endpoint set by upstreamEndpoint)
                            |
                            v
                   generateAssistantResponse
@@ -264,7 +269,7 @@ docker compose logs -f
 ```bash
 # Health check
 curl http://localhost:8080/health
-# {"service":"kiro2api","status":"ok","version":"0.21.0"}
+# {"service":"kiro2api","status":"ok","version":"0.23.3"}
 
 # View available models
 curl http://localhost:8080/v1/models \
@@ -290,7 +295,7 @@ Seeing AI response text means deployment succeeded. If you get 401, check your A
 > - `x-goog-api-key: sk-xxx` (used by the official Gemini SDKs)
 > - `?api_key=sk-xxx`, `?token=sk-xxx` or `?key=sk-xxx` in the query string, for clients that cannot set headers
 >
-> Use the **standard bare prefix** for the base URL: OpenAI = `{host}/v1`, Anthropic = `{host}` (the SDK appends `/v1/messages` automatically), Gemini = `{host}/v1beta`. You may also use the explicit vendor prefixes `/openai/v1`, `/claude/v1`, `/gemini/v1beta`.
+> Use the **standard bare prefix** for the base URL: OpenAI = `{host}/v1`, Anthropic = `{host}` (the SDK appends `/v1/messages` automatically), Gemini = `{host}` with the API version set to `v1beta` (see the example below). You may also use the explicit vendor prefixes `/openai/v1`, `/claude/v1`, `/gemini/v1beta`.
 
 <details>
 <summary><b>OpenAI SDK (Python)</b></summary>
@@ -341,7 +346,7 @@ from google import genai
 
 client = genai.Client(
     api_key="sk-your-api-key",
-    http_options={"base_url": "http://localhost:8080/v1beta"},
+    http_options={"base_url": "http://localhost:8080", "api_version": "v1beta"},
 )
 
 resp = client.models.generate_content(
@@ -470,7 +475,7 @@ Priority: **command-line flags > environment variables > `config.json` > built-i
 | `HOST` | ❌ | `127.0.0.1` (image ships `0.0.0.0`) | Listen address |
 | `PORT` | ❌ | `8080` | Service port (the compose port mapping and the healthcheck both follow this value) |
 | `REGION` | ❌ | `us-east-1` | Default AWS region (the region inside the account's `profileArn` takes precedence) |
-| `LOAD_BALANCING_MODE` | ❌ | `priority` | Load balancing: `priority` (equal-weight round-robin) / `balanced` (weighted by weight) |
+| `LOAD_BALANCING_MODE` | ❌ | `priority` | Load balancing: `priority` (stays on the current account and switches only when it becomes unavailable, lowest priority number first) / `balanced` (round-robin weighted by weight) |
 | `MAX_RPM_PER_CREDENTIAL` | ❌ | `0` | Per-account per-minute request cap, `0` = unlimited |
 | `CREDENTIALS_PATH` | ❌ | `credentials.json`, resolved next to the `-c` config file (so `/app/data/credentials.json` in the container) | Credentials file path; overridden by the `--credentials` flag |
 | `KIRO_API_KEY` | ❌ | none | Start the service straight from a single Kiro API Key (`ksk_` prefix): it is merged into the account pool at startup and persisted; an identical key is not imported twice. Enough to run with no credentials file in the mounted volume |
@@ -489,17 +494,17 @@ Priority: **command-line flags > environment variables > `config.json` > built-i
   "maxRpmPerCredential": 0,
   "logCapacity": 5000,
   "kiroVersion": "1.7.25",
-  "upstreamEndpoint": "ide",
+  "upstreamEndpoint": "ide-runtime",
   "kiroCliVersion": "3.10.2",
   "systemVersion": "win32#10.0.22631",
   "nodeVersion": "24.22.1"
 }
 ```
 
-`upstreamEndpoint` is `ide` (default) or `cli`; `kiroCliVersion` defaults to `3.10.2`. Updating the IDE version alone does not switch services: select CLI for the new service. Credential files optionally accept `provider` (`social`, `builder_id`, `idc`, `api_key`), `profileArn`, and per-account `endpoint` (`ide` / `cli`, overriding the global setting).
+`upstreamEndpoint` is `ide-runtime` (default), `cli`, or `ide` (the old host, disabled upstream; never switched to automatically); `kiroCliVersion` defaults to `3.10.2`. Credential files optionally accept `provider` (`social`, `builder_id`, `idc`, `api_key`), `profileArn`, and per-account `endpoint` (same values, overriding the global setting).
 
 - `logCapacity`: ring-buffer size for live logs; `>0` enables log capture (admin log-page replay/SSE), `0` disables it (the log endpoint returns 503); default `5000`.
-- `kiroVersion`/`systemVersion`/`nodeVersion`: spoofed UA version numbers, injected from config.
+- `kiroVersion`/`systemVersion`/`nodeVersion`: client version numbers used for upstream requests, injected from config.
 
 ---
 
@@ -507,13 +512,13 @@ Priority: **command-line flags > environment variables > `config.json` > built-i
 
 1. **Always set both `API_KEY` and `ADMIN_API_KEY` for external deployments**: with `API_KEY` empty the protocol endpoints are openly accessible (startup warns); with neither `adminApiKey` nor `apiKey` configured, `/api/admin/*` is just as open — credentials, API-KEYs, and the auth settings can all be rewritten by anyone. The `/admin` and `/user` panels themselves are never gated (the real gate sits on their `/api/**` endpoints); be careful changing `HOST=0.0.0.0` on bare metal.
 
-2. **Available models depend on the account subscription tier**: the free tier (KIRO FREE) usually authorizes only `claude-sonnet-4.5`; requesting an unsupported model returns `400` (`INVALID_MODEL_ID`), without blind retries or penalizing accounts.
+2. **Available models depend on the account subscription tier**: the free tier (KIRO FREE) usually authorizes only `claude-sonnet-4.5`; if an account does not support the requested model, the next one is tried, and `400` (`INVALID_MODEL_ID`) is returned only when none supports it. Accounts are not penalized.
 
-3. **Token self-healing**: tokens are refreshed in memory automatically on expiry and atomically written back to `credentials.json`; only genuine credential invalidation is permanently disabled, while quota/risk-control/rate-limit all cool down and self-heal.
+3. **Token self-healing**: tokens are refreshed in memory automatically on expiry and atomically written back to `credentials.json`. Only genuine credential invalidation disables an account permanently. Transient failures such as throttling recover after a cooldown; accounts that are out of quota or suspended upstream are taken out of use.
 
 4. **Streaming Output**: all four protocols support streaming; when `stream:false`, the service still decodes the event stream internally and returns the complete JSON in one shot after collection. An upstream error or a mid-stream transport interruption always ends the stream with that protocol's own error event — never a normal finish — and hitting the upstream's output budget or exhausting the context is reported with the matching truncation reason (`length` / `max_tokens` / `MAX_TOKENS`) instead of a clean stop.
 
-5. **Network Environment**: the deployment server must be able to reach the AWS CodeWhisperer/Kiro endpoints (`*.amazonaws.com`).
+5. **Network Environment**: the deployment server must be able to reach `*.kiro.dev` (default endpoint) and `*.amazonaws.com`; interactive login also uses `*.awsapps.com`.
 
 6. **Generation parameters are accepted but ignored**: `temperature` (and every other sampling knob), `max_tokens` / `max_output_tokens` / `maxOutputTokens`, and `tool_choice` are all dropped — the Kiro data plane has no wire fields for them, so nothing is forwarded and nothing errors. `max_tokens` does not cap the answer, and a tool cannot be forced. The one exception is Gemini `toolConfig` with `functionCallingConfig.mode: "NONE"`, honored by withholding the tool definitions. See [API.md](API.md#post-openaiv1chatcompletions).
 
@@ -538,7 +543,7 @@ kiro2api/
 │   │   └── gemini/                 #   Gemini native v1beta
 │   ├── kiro/                       # Kiro data plane
 │   │   ├── pool.rs                 #   account pool (load balancing + failure classify + cooldown)
-│   │   ├── provider.rs             #   upstream send + endpoint fallback
+│   │   ├── provider.rs             #   upstream send + retry
 │   │   ├── convert.rs              #   model mapping + request/response conversion
 │   │   ├── ensure_fresh.rs / refresh.rs  # single-flight token refresh
 │   │   ├── eventstream/            #   AWS eventstream frame decoding
@@ -569,10 +574,10 @@ kiro2api/
 - [x] Four protocol front ends (OpenAI / Anthropic / OpenAI-Responses / Gemini)
 - [x] Anthropic Messages hub mother format + unified relay core
 - [x] Streaming (SSE) + true function-call pass-through + image multimodal
-- [x] Kiro account pool (multi-account round-robin, tiered cooldown, load balancing)
+- [x] Kiro account pool (multi-account scheduling, failure cooldown, load balancing)
 - [x] Single-flight automatic token refresh + atomic write-back
-- [x] Endpoint fallback (Kiro/CodeWhisperer/AmazonQ) + cross-account retry
-- [x] Body-aware failure classification (only permanent invalidation is disabled, the rest cool down and self-heal)
+- [x] Backoff + cross-account retry
+- [x] Body-aware failure classification (invalid credentials disabled permanently, transient failures cooled down, exhausted accounts taken out of use)
 - [x] Unified auth gate (Bearer / x-api-key / x-goog-api-key / ?api_key= / ?token= / ?key=)
 - [x] Web management panel (credentials/login/API-KEY/usage/logs/balance/settings)
 - [x] User panel (holder signs in with their own API-KEY)
@@ -602,7 +607,7 @@ kiro2api is primarily maintained by one person — contributions via code, docs,
 
 ## 🙏 Acknowledgments
 
-Thanks to everyone who submitted bug reproductions, logs, compatibility feedback, and feature suggestions through [Issues](https://github.com/xwteam/kiro2api/issues). Your feedback directly drove the iteration of core capabilities such as the account pool, token self-healing, endpoint fallback, multi-protocol compatibility, and the Web panel.
+Thanks to everyone who submitted bug reproductions, logs, compatibility feedback, and feature suggestions through [Issues](https://github.com/xwteam/kiro2api/issues). Your feedback directly drove the iteration of core capabilities such as the account pool, token self-healing, failure retry, multi-protocol compatibility, and the Web panel.
 
 ---
 

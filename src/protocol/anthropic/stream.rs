@@ -68,7 +68,6 @@ pub fn text_delta(index: u32, text: &str) -> SseEvent {
     )
 }
 
-/// `content_block_start`:`tool_use` 块起始(带 `id`/`name`,`input` 初始为空对象)。
 /// `content_block_start`:thinking 块起始(照 Anthropic 公开规范)。
 pub fn thinking_start(index: u32) -> SseEvent {
     SseEvent::new(
@@ -93,6 +92,7 @@ pub fn thinking_delta(index: u32, text: &str) -> SseEvent {
     )
 }
 
+/// `content_block_start`:`tool_use` 块起始(带 `id`/`name`,`input` 初始为空对象)。
 pub fn tool_use_start(index: u32, id: &str, name: &str) -> SseEvent {
     SseEvent::new(
         "content_block_start",
@@ -101,6 +101,14 @@ pub fn tool_use_start(index: u32, id: &str, name: &str) -> SseEvent {
             "index": index,
             "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} }
         }),
+    )
+}
+
+/// `content_block_start`:内容块原样给出(服务端工具调用、搜索结果等不走增量的块)。
+pub fn block_start(index: u32, content_block: serde_json::Value) -> SseEvent {
+    SseEvent::new(
+        "content_block_start",
+        json!({ "type": "content_block_start", "index": index, "content_block": content_block }),
     )
 }
 
