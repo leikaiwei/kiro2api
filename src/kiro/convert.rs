@@ -126,6 +126,8 @@ pub fn map_model(client_model: &str) -> Option<String> {
     if m.contains("sonnet") {
         let id = if ver(&m, "4.6") {
             "claude-sonnet-4.6"
+        } else if has_exact_minor(&m, "sonnet-5", "6") {
+            "claude-sonnet-5.6"
         } else if has_exact_minor(&m, "sonnet-5", "5") {
             "claude-sonnet-5.5"
         } else if m.contains("sonnet-5") {

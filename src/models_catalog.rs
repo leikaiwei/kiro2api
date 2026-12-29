@@ -21,6 +21,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     e("claude-sonnet-4.6", "Claude Sonnet 4.6", 200_000),
     e("claude-sonnet-5", "Claude Sonnet 5", 200_000),
     e("claude-sonnet-5.5", "Claude Sonnet 5.5", 1_000_000),
+    e("claude-sonnet-5.6", "Claude Sonnet 5.6", 1_000_000),
     e("claude-opus-4.5", "Claude Opus 4.5", 200_000),
     e("claude-opus-4.6", "Claude Opus 4.6", 200_000),
     e("claude-opus-4.7", "Claude Opus 4.7", 200_000),

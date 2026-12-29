@@ -3457,7 +3457,7 @@ mod tests {
 
     /// 核对上游实际收到的 modelId，响应里的 model 可能只是回显客户端原名。
     #[tokio::test]
-    async fn sonnet_5_5_is_forwarded_in_current_message_and_history() {
+    async fn sonnet_version_is_forwarded_in_current_message_and_history() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/generateAssistantResponse"))
@@ -3469,13 +3469,19 @@ mod tests {
             .await;
         let st = state(&server.uri(), vec![cred()]);
         let app = messages_router(st.clone()).merge(crate::protocol::openai::openai_router(st));
+        let messages = "/v1/messages";
+        let chat = "/v1/chat/completions";
         let cases = [
-            ("/v1/messages", "claude-sonnet-5-5", false),
-            ("/v1/messages", "claude-sonnet-5.5", true),
-            ("/v1/chat/completions", "claude-sonnet-5.5", false),
-            ("/v1/chat/completions", "claude-sonnet-5-5", true),
+            (messages, "claude-sonnet-5-5", false, "claude-sonnet-5.5"),
+            (messages, "claude-sonnet-5.5", true, "claude-sonnet-5.5"),
+            (chat, "claude-sonnet-5.5", false, "claude-sonnet-5.5"),
+            (chat, "claude-sonnet-5-5", true, "claude-sonnet-5.5"),
+            (messages, "claude-sonnet-5-6", true, "claude-sonnet-5.6"),
+            (messages, "claude-sonnet-5.6", false, "claude-sonnet-5.6"),
+            (chat, "claude-sonnet-5-6", false, "claude-sonnet-5.6"),
+            (chat, "claude-sonnet-5.6", true, "claude-sonnet-5.6"),
         ];
-        for (uri, model, stream) in cases {
+        for (uri, model, stream, _) in cases {
             let body = serde_json::json!({
                 "model": model, "stream": stream, "max_tokens": 16,
                 "messages": [
@@ -3500,11 +3506,11 @@ mod tests {
         }
         let sent = server.received_requests().await.unwrap();
         assert_eq!(sent.len(), cases.len());
-        for request in sent {
+        for (request, (_, model, _, expected)) in sent.iter().zip(cases) {
             let wire: serde_json::Value = request.body_json().unwrap();
             let conversation = &wire["conversationState"];
             for turn in [&conversation["currentMessage"], &conversation["history"][0]] {
-                assert_eq!(turn["userInputMessage"]["modelId"], "claude-sonnet-5.5");
+                assert_eq!(turn["userInputMessage"]["modelId"], expected, "{model}");
             }
         }
     }
